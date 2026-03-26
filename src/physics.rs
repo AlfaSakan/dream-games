@@ -7,7 +7,9 @@ pub const MALLET_R: f32 = 40.0;
 pub const GOAL_Y_MIN: f32 = 133.0;
 pub const GOAL_Y_MAX: f32 = 267.0;
 const FRICTION: f32 = 0.99;
-const RESTITUTION: f32 = 1.1;
+const RESTITUTION: f32 = 0.75;
+const MAX_MALLET_SPEED: f32 = 350.0;
+const MAX_PUCK_SPEED: f32 = 550.0;
 
 pub struct PhysicsResult {
     /// Some(scorer) where scorer = 1 means p1 scored (puck went into p2's goal),
@@ -85,6 +87,10 @@ pub fn apply_mallet_collision(
     puck.x = mallet_x + nx * min_dist;
     puck.y = mallet_y + ny * min_dist;
 
+    // Clamp mallet velocity so fast mouse flicks don't launch the puck at extreme speed
+    let mallet_vx = mallet_vx.clamp(-MAX_MALLET_SPEED, MAX_MALLET_SPEED);
+    let mallet_vy = mallet_vy.clamp(-MAX_MALLET_SPEED, MAX_MALLET_SPEED);
+
     // Relative velocity of puck with respect to mallet
     let rel_vx = puck.vx - mallet_vx;
     let rel_vy = puck.vy - mallet_vy;
@@ -94,6 +100,14 @@ pub fn apply_mallet_collision(
     if dot < 0.0 {
         puck.vx -= (1.0 + RESTITUTION) * dot * nx;
         puck.vy -= (1.0 + RESTITUTION) * dot * ny;
+    }
+
+    // Hard cap on puck speed after collision
+    let speed = (puck.vx * puck.vx + puck.vy * puck.vy).sqrt();
+    if speed > MAX_PUCK_SPEED {
+        let scale = MAX_PUCK_SPEED / speed;
+        puck.vx *= scale;
+        puck.vy *= scale;
     }
 }
 
