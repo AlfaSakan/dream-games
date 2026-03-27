@@ -73,13 +73,16 @@ async fn create_table(State(tables): State<TableMap>) -> impl IntoResponse {
 
             if let Some(msg) = extra_msg {
                 broadcast_all(&room_clone.senders, &msg).await;
+                // Skip state broadcast this tick; next tick will send the new state.
+                // This ensures the RoundResult overlay isn't immediately overwritten
+                // by the following State(Betting) message in the same JS event loop tick.
+            } else {
+                let state_msg = {
+                    let state = room_clone.state.read().await;
+                    state.to_state_message()
+                };
+                broadcast_all(&room_clone.senders, &state_msg).await;
             }
-
-            let state_msg = {
-                let state = room_clone.state.read().await;
-                state.to_state_message()
-            };
-            broadcast_all(&room_clone.senders, &state_msg).await;
         }
     });
 

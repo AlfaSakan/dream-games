@@ -139,17 +139,23 @@ impl GameState {
     }
 
     pub fn remove_player(&mut self, seat: u8) {
+        // Capture whether the leaving player is the current one BEFORE removal.
+        let current_player_leaving = self.current_seat_idx
+            .and_then(|idx| self.players.get(idx))
+            .is_some_and(|p| p.seat == seat);
+
         self.players.retain(|p| p.seat != seat);
-        // If the current player disconnected, advance
-        if let Some(idx) = self.current_seat_idx {
-            if idx >= self.players.len() || self.players.get(idx).map(|p| p.seat) != Some(seat) {
-                // Index might be stale; re-sync
-                self.current_seat_idx = self.players.iter().position(|p| p.status == PlayerStatus::Playing);
-                if self.current_seat_idx.is_none() && self.phase == Phase::Playing {
-                    self.start_dealer_turn();
-                }
+
+        // Re-sync current_seat_idx if the active player left, or if their index
+        // became out-of-bounds after the Vec shrank.
+        let idx_stale = self.current_seat_idx.is_some_and(|idx| idx >= self.players.len());
+        if current_player_leaving || idx_stale {
+            self.current_seat_idx = self.players.iter().position(|p| p.status == PlayerStatus::Playing);
+            if self.current_seat_idx.is_none() && self.phase == Phase::Playing {
+                self.start_dealer_turn();
             }
         }
+
         // If nobody left, reset
         if self.players.is_empty() {
             *self = Self::new();
@@ -385,9 +391,9 @@ impl GameState {
             self.dealer_hand.push(c);
         }
 
-        // Natural blackjack check
+        // Natural blackjack check (must be exactly the initial 2 cards)
         for p in &mut self.players {
-            if p.status == PlayerStatus::Playing && hand_value(&p.hand) == 21 {
+            if p.status == PlayerStatus::Playing && p.hand.len() == 2 && hand_value(&p.hand) == 21 {
                 p.status = PlayerStatus::Blackjack;
             }
         }

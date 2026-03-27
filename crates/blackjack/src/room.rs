@@ -35,7 +35,16 @@ pub async fn add_player(room: Arc<Room>, ws: WebSocket) -> Option<u8> {
     let seat = {
         let state = room.state.read().await;
         let taken: std::collections::HashSet<u8> = state.players.iter().map(|p| p.seat).collect();
-        (1u8..=5).find(|s| !taken.contains(s))?
+        (1u8..=5).find(|s| !taken.contains(s))
+    };
+
+    let Some(seat) = seat else {
+        // Table is full — notify the client before closing
+        let (mut sink, _) = ws.split();
+        let msg = serde_json::to_string(&ServerMessage::Error { message: "Table is full".to_owned() })
+            .unwrap_or_default();
+        let _ = sink.send(Message::Text(msg)).await;
+        return None;
     };
 
     let (sink, mut stream) = ws.split();
@@ -150,8 +159,10 @@ pub async fn broadcast_all(senders: &SenderMap, msg: &ServerMessage) {
         Ok(j) => j,
         Err(e) => { error!(error = %e, "Serialization failed"); return; }
     };
-    let map = senders.lock().await;
-    for sender in map.values() {
+    // Clone the list under the lock, then release the lock before sending.
+    // This prevents a slow client from blocking all other players.
+    let list: Vec<Sender> = senders.lock().await.values().cloned().collect();
+    for sender in list {
         if let Err(e) = sender.lock().await.send(Message::Text(json.clone())).await {
             error!(error = %e, "Broadcast send failed");
         }
@@ -163,9 +174,12 @@ async fn broadcast_except(senders: &SenderMap, exclude_seat: u8, msg: &ServerMes
         Ok(j) => j,
         Err(e) => { error!(error = %e, "Serialization failed"); return; }
     };
-    let map = senders.lock().await;
-    for (&seat, sender) in &*map {
-        if seat == exclude_seat { continue; }
+    let list: Vec<(u8, Sender)> = senders.lock().await
+        .iter()
+        .filter(|&(&seat, _)| seat != exclude_seat)
+        .map(|(&seat, s)| (seat, s.clone()))
+        .collect();
+    for (seat, sender) in list {
         if let Err(e) = sender.lock().await.send(Message::Text(json.clone())).await {
             error!(error = %e, "Broadcast send failed for seat {seat}");
         }
