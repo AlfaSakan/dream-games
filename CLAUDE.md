@@ -152,3 +152,13 @@ pedantic = "warn"
 - ALWAYS use `edition = "2024"` (not 2021 or earlier)
 - Include `rust-version` for MSRV clarity
 - Enable clippy lints by default
+
+## Agent skills
+
+### Issue tracker
+
+Issues live as GitHub issues in this repo (via the `gh` CLI). See `docs/agents/issue-tracker.md`.
+
+### Domain docs
+
+Single-context: `CONTEXT.md` + `docs/adr/` at the repo root. See `docs/agents/domain.md`.
