@@ -677,9 +677,14 @@ fn handle_restart_input(keyboard: Res<ButtonInput<KeyCode>>, mut level: ResMut<L
     level.layout_generation += 1;
     level.state = match level.state.status {
         Status::Died => generate_level(rand::random()),
-        Status::Descended => {
-            generate_next_level(rand::random(), level.state.depth + 1, level.state.player_hp)
-        }
+        Status::Descended => generate_next_level(
+            rand::random(),
+            level.state.depth + 1,
+            level.state.player_hp,
+            level.state.player_min_damage,
+            level.state.player_max_damage,
+            level.state.player_hit_chance,
+        ),
         Status::Playing => unreachable!("guarded above"),
     };
 }

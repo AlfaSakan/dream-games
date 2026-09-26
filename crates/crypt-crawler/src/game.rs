@@ -22,6 +22,14 @@ const HIT_CHANCE: f64 = 0.7;
 const MIN_DAMAGE: i32 = 1;
 const MAX_DAMAGE: i32 = 4;
 
+/// Default seed values for `GameState::player_min_damage`/`player_max_damage`/
+/// `player_hit_chance`. Currently identical to the enemy-facing constants
+/// above — this prefactor gives ticket #2 (Reward offer & Stat-Modifier
+/// cards) somewhere to apply per-run modifiers without touching `step`.
+pub const PLAYER_STARTING_MIN_DAMAGE: i32 = MIN_DAMAGE;
+pub const PLAYER_STARTING_MAX_DAMAGE: i32 = MAX_DAMAGE;
+pub const PLAYER_STARTING_HIT_CHANCE: f64 = HIT_CHANCE;
+
 /// The depth a fresh run starts at.
 pub const STARTING_DEPTH: u32 = 1;
 /// Hard cap on simultaneous enemies per level — also sizes main.rs's fixed
@@ -113,6 +121,14 @@ pub struct GameState {
     pub tiles: Vec<Tile>,
     pub player: Position,
     pub player_hp: i32,
+    /// The player's own damage range and hit chance, distinct from the
+    /// enemy-facing `MIN_DAMAGE`/`MAX_DAMAGE`/`HIT_CHANCE` constants. Seeded
+    /// from `PLAYER_STARTING_*` in `generate_level` and carried forward
+    /// across depths via `generate_next_level`, exactly like `player_hp` —
+    /// see ticket #2, which will let cards modify these mid-run.
+    pub player_min_damage: i32,
+    pub player_max_damage: i32,
+    pub player_hit_chance: f64,
     pub enemies: Vec<Enemy>,
     /// Damage dealt to the player by the turn that produced this state, or 0
     /// when nothing landed. Rendering-only signal: the Bevy layer reads it to
@@ -210,18 +226,47 @@ fn carve_corridor(
 /// connected component containing the entrance (first room's center) and the
 /// staircase (last room's center) — see `generated_level_connects_entrance_to_staircase_across_seeds`.
 pub fn generate_level(seed: u64) -> GameState {
-    generate_dungeon(seed, STARTING_DEPTH, PLAYER_STARTING_HP)
+    generate_dungeon(
+        seed,
+        STARTING_DEPTH,
+        PLAYER_STARTING_HP,
+        PLAYER_STARTING_MIN_DAMAGE,
+        PLAYER_STARTING_MAX_DAMAGE,
+        PLAYER_STARTING_HIT_CHANCE,
+    )
 }
 
 /// Builds the next dungeon level after the player descends: a fresh layout
-/// for `seed`, `depth` scaling enemy count/HP, and `player_hp` carried
-/// forward unchanged rather than reset — descending must not heal or harm
-/// the player relative to how they left the previous level.
-pub fn generate_next_level(seed: u64, depth: u32, player_hp: i32) -> GameState {
-    generate_dungeon(seed, depth, player_hp)
+/// for `seed`, `depth` scaling enemy count/HP, and the player's HP and
+/// combat stats carried forward unchanged rather than reset — descending
+/// must not heal, harm, or reset the player relative to how they left the
+/// previous level.
+pub fn generate_next_level(
+    seed: u64,
+    depth: u32,
+    player_hp: i32,
+    player_min_damage: i32,
+    player_max_damage: i32,
+    player_hit_chance: f64,
+) -> GameState {
+    generate_dungeon(
+        seed,
+        depth,
+        player_hp,
+        player_min_damage,
+        player_max_damage,
+        player_hit_chance,
+    )
 }
 
-fn generate_dungeon(seed: u64, depth: u32, player_hp: i32) -> GameState {
+fn generate_dungeon(
+    seed: u64,
+    depth: u32,
+    player_hp: i32,
+    player_min_damage: i32,
+    player_max_damage: i32,
+    player_hit_chance: f64,
+) -> GameState {
     let width = GRID_WIDTH;
     let height = GRID_HEIGHT;
     let mut rng = StdRng::seed_from_u64(seed);
@@ -302,6 +347,9 @@ fn generate_dungeon(seed: u64, depth: u32, player_hp: i32) -> GameState {
         tiles,
         player: entrance,
         player_hp,
+        player_min_damage,
+        player_max_damage,
+        player_hit_chance,
         enemies,
         player_damage_taken: 0,
         staircase,
@@ -338,9 +386,15 @@ fn find_floor_tile_other_than(
 /// Rolls a hit-chance check, then a damage-range roll on hit, applying
 /// damage to `target_hp`. Applies no damage on a miss. Returns the damage
 /// dealt — 0 on a miss.
-fn resolve_attack(target_hp: &mut i32, rng: &mut impl Rng) -> i32 {
-    if rng.gen_bool(HIT_CHANCE) {
-        let damage = rng.gen_range(MIN_DAMAGE..=MAX_DAMAGE);
+fn resolve_attack(
+    target_hp: &mut i32,
+    min_damage: i32,
+    max_damage: i32,
+    hit_chance: f64,
+    rng: &mut impl Rng,
+) -> i32 {
+    if rng.gen_bool(hit_chance) {
+        let damage = rng.gen_range(min_damage..=max_damage);
         *target_hp -= damage;
         damage
     } else {
@@ -411,7 +465,13 @@ pub fn step(state: &GameState, action: PlayerAction, rng: &mut impl Rng) -> Game
         .iter_mut()
         .find(|enemy| enemy.hp > 0 && enemy.position == candidate)
     {
-        enemy.damage_taken = resolve_attack(&mut enemy.hp, rng);
+        enemy.damage_taken = resolve_attack(
+            &mut enemy.hp,
+            state.player_min_damage,
+            state.player_max_damage,
+            state.player_hit_chance,
+            rng,
+        );
     } else if state.is_walkable(candidate) {
         next.player = candidate;
     }
@@ -427,7 +487,8 @@ pub fn step(state: &GameState, action: PlayerAction, rng: &mut impl Rng) -> Game
         let from = next.enemies[i].position;
         let enemy_move = step_toward(from, next.player);
         if enemy_move == next.player {
-            let damage = resolve_attack(&mut next.player_hp, rng);
+            let damage =
+                resolve_attack(&mut next.player_hp, MIN_DAMAGE, MAX_DAMAGE, HIT_CHANCE, rng);
             next.player_damage_taken += damage;
         } else if next.is_walkable(enemy_move)
             && !next
@@ -575,6 +636,9 @@ mod tests {
             tiles: vec![Tile::Floor; 5],
             player: Position { x: 1, y: 0 },
             player_hp: PLAYER_STARTING_HP,
+            player_min_damage: PLAYER_STARTING_MIN_DAMAGE,
+            player_max_damage: PLAYER_STARTING_MAX_DAMAGE,
+            player_hit_chance: PLAYER_STARTING_HIT_CHANCE,
             enemies: vec![Enemy {
                 position: Position { x: 3, y: 0 },
                 hp: ENEMY_STARTING_HP,
@@ -623,6 +687,9 @@ mod tests {
             ],
             player: Position { x: 1, y: 1 },
             player_hp: PLAYER_STARTING_HP,
+            player_min_damage: PLAYER_STARTING_MIN_DAMAGE,
+            player_max_damage: PLAYER_STARTING_MAX_DAMAGE,
+            player_hit_chance: PLAYER_STARTING_HIT_CHANCE,
             enemies: vec![Enemy {
                 position: Position { x: 1, y: 1 },
                 hp: 0,
@@ -649,6 +716,9 @@ mod tests {
             tiles: vec![Tile::Floor],
             player: Position { x: 0, y: 0 },
             player_hp: PLAYER_STARTING_HP,
+            player_min_damage: PLAYER_STARTING_MIN_DAMAGE,
+            player_max_damage: PLAYER_STARTING_MAX_DAMAGE,
+            player_hit_chance: PLAYER_STARTING_HIT_CHANCE,
             enemies: vec![Enemy {
                 position: Position { x: 0, y: 0 },
                 hp: 0,
@@ -752,7 +822,7 @@ mod tests {
         for seed in 0..2000u64 {
             let mut rng = StdRng::seed_from_u64(seed);
             let mut hp = 100;
-            let damage = resolve_attack(&mut hp, &mut rng);
+            let damage = resolve_attack(&mut hp, MIN_DAMAGE, MAX_DAMAGE, HIT_CHANCE, &mut rng);
             assert_eq!(
                 damage,
                 100 - hp,
@@ -771,7 +841,7 @@ mod tests {
         for seed in 0..2000u64 {
             let mut rng = StdRng::seed_from_u64(seed);
             let mut hp = 100;
-            if resolve_attack(&mut hp, &mut rng) > 0 {
+            if resolve_attack(&mut hp, MIN_DAMAGE, MAX_DAMAGE, HIT_CHANCE, &mut rng) > 0 {
                 hits += 1;
             } else {
                 misses += 1;
@@ -860,6 +930,9 @@ mod tests {
             tiles: vec![Tile::Floor; 4],
             player: Position { x: 1, y: 0 },
             player_hp: 1,
+            player_min_damage: PLAYER_STARTING_MIN_DAMAGE,
+            player_max_damage: PLAYER_STARTING_MAX_DAMAGE,
+            player_hit_chance: PLAYER_STARTING_HIT_CHANCE,
             enemies: vec![Enemy {
                 position: Position { x: 3, y: 0 },
                 hp: ENEMY_STARTING_HP,
@@ -895,6 +968,9 @@ mod tests {
             tiles: vec![Tile::Floor, Tile::Floor, Tile::Staircase],
             player: Position { x: 1, y: 0 },
             player_hp: PLAYER_STARTING_HP,
+            player_min_damage: PLAYER_STARTING_MIN_DAMAGE,
+            player_max_damage: PLAYER_STARTING_MAX_DAMAGE,
+            player_hit_chance: PLAYER_STARTING_HIT_CHANCE,
             enemies: vec![Enemy {
                 position: Position { x: 0, y: 0 },
                 hp: 0,
@@ -925,6 +1001,9 @@ mod tests {
             tiles: vec![Tile::Floor, Tile::Floor, Tile::Staircase, Tile::Floor],
             player: Position { x: 1, y: 0 },
             player_hp: 1,
+            player_min_damage: PLAYER_STARTING_MIN_DAMAGE,
+            player_max_damage: PLAYER_STARTING_MAX_DAMAGE,
+            player_hit_chance: PLAYER_STARTING_HIT_CHANCE,
             enemies: vec![Enemy {
                 position: Position { x: 3, y: 0 },
                 hp: ENEMY_STARTING_HP,
@@ -966,6 +1045,9 @@ mod tests {
             tiles: vec![Tile::Floor; 3],
             player: Position { x: 1, y: 0 },
             player_hp: 0,
+            player_min_damage: PLAYER_STARTING_MIN_DAMAGE,
+            player_max_damage: PLAYER_STARTING_MAX_DAMAGE,
+            player_hit_chance: PLAYER_STARTING_HIT_CHANCE,
             enemies: vec![Enemy {
                 position: Position { x: 2, y: 0 },
                 hp: ENEMY_STARTING_HP,
@@ -999,14 +1081,89 @@ mod tests {
     #[test]
     fn generate_next_level_increments_depth() {
         let base = generate_level(0);
-        let next = generate_next_level(1, base.depth + 1, base.player_hp);
+        let next = generate_next_level(
+            1,
+            base.depth + 1,
+            base.player_hp,
+            base.player_min_damage,
+            base.player_max_damage,
+            base.player_hit_chance,
+        );
         assert_eq!(next.depth, base.depth + 1);
     }
 
     #[test]
     fn generate_next_level_carries_forward_player_hp() {
-        let next = generate_next_level(1, 2, 7);
+        let next = generate_next_level(
+            1,
+            2,
+            7,
+            PLAYER_STARTING_MIN_DAMAGE,
+            PLAYER_STARTING_MAX_DAMAGE,
+            PLAYER_STARTING_HIT_CHANCE,
+        );
         assert_eq!(next.player_hp, 7);
+    }
+
+    #[test]
+    fn generate_level_seeds_player_combat_stats_from_defaults() {
+        let state = generate_level(0);
+        assert_eq!(state.player_min_damage, PLAYER_STARTING_MIN_DAMAGE);
+        assert_eq!(state.player_max_damage, PLAYER_STARTING_MAX_DAMAGE);
+        #[allow(clippy::float_cmp)] // value is carried through unchanged, not computed
+        {
+            assert_eq!(state.player_hit_chance, PLAYER_STARTING_HIT_CHANCE);
+        }
+    }
+
+    #[test]
+    fn generate_next_level_carries_forward_player_combat_stats() {
+        let next = generate_next_level(1, 2, PLAYER_STARTING_HP, 3, 9, 0.5);
+        assert_eq!(next.player_min_damage, 3);
+        assert_eq!(next.player_max_damage, 9);
+        #[allow(clippy::float_cmp)] // value is carried through unchanged, not computed
+        {
+            assert_eq!(next.player_hit_chance, 0.5);
+        }
+    }
+
+    #[test]
+    fn player_bump_attack_uses_player_combat_stats_not_enemy_constants() {
+        // A guaranteed hit (hit_chance 1.0) with a fixed damage range distinct
+        // from MIN_DAMAGE/MAX_DAMAGE: if the player's own fields are being
+        // read, every hit lands for exactly 7 damage, which is out of the
+        // enemy-facing MIN_DAMAGE..=MAX_DAMAGE range.
+        let mut state = corridor_state();
+        state.enemies[0].position = Position { x: 2, y: 0 }; // adjacent to the player
+        state.enemies[0].hp = 100;
+        state.enemies[0].max_hp = 100;
+        state.player_min_damage = 7;
+        state.player_max_damage = 7;
+        state.player_hit_chance = 1.0;
+
+        let mut rng = StdRng::seed_from_u64(0);
+        let next = step(&state, PlayerAction::Move(Direction::Right), &mut rng);
+        assert_eq!(next.enemies[0].damage_taken, 7);
+        assert!(!(MIN_DAMAGE..=MAX_DAMAGE).contains(&7));
+    }
+
+    #[test]
+    fn enemy_attack_still_uses_shared_constants_regardless_of_player_combat_stats() {
+        // The player's own fields are set to an impossible hit chance so any
+        // damage taken by the player must have come from the enemy's
+        // constant-driven roll, not the player's fields leaking into it.
+        let mut state = corridor_state();
+        state.player_min_damage = 999;
+        state.player_max_damage = 999;
+        state.player_hit_chance = 0.0;
+
+        let mut rng = StdRng::seed_from_u64(2);
+        let next = step(&state, PlayerAction::Move(Direction::Right), &mut rng);
+        let damage_taken = state.player_hp - next.player_hp;
+        assert!(
+            damage_taken == 0 || (MIN_DAMAGE..=MAX_DAMAGE).contains(&damage_taken),
+            "enemy attack damage {damage_taken} must stay within the shared MIN_DAMAGE..=MAX_DAMAGE range"
+        );
     }
 
     #[test]
@@ -1027,7 +1184,14 @@ mod tests {
         for depth in [1u32, 2, 3, 5, 10] {
             let expected = enemy_max_hp_for_depth(depth);
             for seed in 0..20u64 {
-                let state = generate_next_level(seed, depth, PLAYER_STARTING_HP);
+                let state = generate_next_level(
+                    seed,
+                    depth,
+                    PLAYER_STARTING_HP,
+                    PLAYER_STARTING_MIN_DAMAGE,
+                    PLAYER_STARTING_MAX_DAMAGE,
+                    PLAYER_STARTING_HIT_CHANCE,
+                );
                 for enemy in &state.enemies {
                     assert_eq!(enemy.max_hp, expected);
                     assert_eq!(enemy.hp, expected);
@@ -1047,6 +1211,9 @@ mod tests {
             tiles: vec![Tile::Floor; 3],
             player: Position { x: 1, y: 0 },
             player_hp: PLAYER_STARTING_HP,
+            player_min_damage: PLAYER_STARTING_MIN_DAMAGE,
+            player_max_damage: PLAYER_STARTING_MAX_DAMAGE,
+            player_hit_chance: PLAYER_STARTING_HIT_CHANCE,
             enemies: vec![
                 Enemy {
                     position: Position { x: 0, y: 0 },
@@ -1097,6 +1264,9 @@ mod tests {
             tiles: vec![Tile::Floor; 5],
             player: Position { x: 4, y: 0 },
             player_hp: PLAYER_STARTING_HP,
+            player_min_damage: PLAYER_STARTING_MIN_DAMAGE,
+            player_max_damage: PLAYER_STARTING_MAX_DAMAGE,
+            player_hit_chance: PLAYER_STARTING_HIT_CHANCE,
             enemies: vec![
                 Enemy {
                     position: Position { x: 0, y: 0 },
