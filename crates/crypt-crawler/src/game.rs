@@ -16,6 +16,12 @@ const MAX_ROOMS: usize = 9;
 const MIN_ROOM_SIZE: i32 = 4;
 const MAX_ROOM_SIZE: i32 = 8;
 
+const PLAYER_STARTING_HP: i32 = 10;
+const ENEMY_STARTING_HP: i32 = 5;
+const HIT_CHANCE: f64 = 0.7;
+const MIN_DAMAGE: i32 = 1;
+const MAX_DAMAGE: i32 = 4;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Tile {
     Floor,
@@ -59,6 +65,11 @@ pub struct GameState {
     pub height: i32,
     pub tiles: Vec<Tile>,
     pub player: Position,
+    pub player_hp: i32,
+    pub enemy: Position,
+    // Reaching zero means the enemy is defeated; run-ending on player_hp
+    // reaching zero is out of scope here (see issue #12).
+    pub enemy_hp: i32,
     // Not yet read by the Bevy shell — reaching it isn't wired to anything
     // this ticket covers, but it's already the tile that renders as `>` and
     // is exercised by the connectivity tests below.
@@ -191,19 +202,90 @@ pub fn generate_level(seed: u64) -> GameState {
     let staircase_idx = (staircase.y * width + staircase.x) as usize;
     tiles[staircase_idx] = Tile::Staircase;
 
+    // Room placement doesn't check for overlap, so two rooms' centers can
+    // coincide by chance — find the first room center distinct from both
+    // the entrance and the staircase, falling back to a grid scan for the
+    // pathological case where every room center collides with one of them.
+    let enemy = rooms
+        .iter()
+        .map(|room| room.center())
+        .find(|&center| center != entrance && center != staircase)
+        .unwrap_or_else(|| find_floor_tile_other_than(&tiles, width, height, entrance, staircase));
+
     GameState {
         width,
         height,
         tiles,
         player: entrance,
+        player_hp: PLAYER_STARTING_HP,
+        enemy,
+        enemy_hp: ENEMY_STARTING_HP,
         staircase,
     }
 }
 
-/// Resolves one turn: for this ticket, that's just the player attempting to
-/// move one tile. Movement into a wall or out of bounds leaves the player in
-/// place.
-pub fn step(state: &GameState, action: PlayerAction) -> GameState {
+/// Scans the grid for any floor tile other than `a` and `b`. Used as a
+/// fallback for enemy placement when every room center collides with the
+/// entrance or staircase.
+fn find_floor_tile_other_than(
+    tiles: &[Tile],
+    width: i32,
+    height: i32,
+    a: Position,
+    b: Position,
+) -> Position {
+    for y in 0..height {
+        for x in 0..width {
+            let pos = Position { x, y };
+            if pos == a || pos == b {
+                continue;
+            }
+            #[allow(clippy::cast_sign_loss)]
+            // x/y are non-negative grid coordinates by construction
+            let idx = (y * width + x) as usize;
+            if tiles[idx] == Tile::Floor {
+                return pos;
+            }
+        }
+    }
+    panic!("generate_level: no floor tile available for enemy placement");
+}
+
+/// Rolls a hit-chance check, then a damage-range roll on hit, applying
+/// damage to `target_hp`. Applies no damage on a miss.
+fn resolve_attack(target_hp: &mut i32, rng: &mut impl Rng) {
+    if rng.gen_bool(HIT_CHANCE) {
+        *target_hp -= rng.gen_range(MIN_DAMAGE..=MAX_DAMAGE);
+    }
+}
+
+/// Moves one tile from `from` toward `to`, along whichever axis has the
+/// greater remaining distance (ties broken toward the x axis). Never moves
+/// diagonally, matching the player's own orthogonal movement.
+fn step_toward(from: Position, to: Position) -> Position {
+    let dx = to.x - from.x;
+    let dy = to.y - from.y;
+    if dx.abs() >= dy.abs() && dx != 0 {
+        Position {
+            x: from.x + dx.signum(),
+            y: from.y,
+        }
+    } else if dy != 0 {
+        Position {
+            x: from.x,
+            y: from.y + dy.signum(),
+        }
+    } else {
+        from
+    }
+}
+
+/// Resolves one full turn: the player attempts to move one tile — moving
+/// into the (living) enemy's tile bump-attacks it instead of moving — then,
+/// if still alive, the enemy takes its turn: it moves one tile toward the
+/// player, or bump-attacks the player if that step would land on them.
+/// Movement into a wall or out of bounds leaves the mover in place.
+pub fn step(state: &GameState, action: PlayerAction, rng: &mut impl Rng) -> GameState {
     let mut next = state.clone();
     let PlayerAction::Move(direction) = action;
     let (dx, dy) = direction.delta();
@@ -211,9 +293,22 @@ pub fn step(state: &GameState, action: PlayerAction) -> GameState {
         x: state.player.x + dx,
         y: state.player.y + dy,
     };
-    if state.is_walkable(candidate) {
+
+    if next.enemy_hp > 0 && candidate == next.enemy {
+        resolve_attack(&mut next.enemy_hp, rng);
+    } else if state.is_walkable(candidate) {
         next.player = candidate;
     }
+
+    if next.enemy_hp > 0 {
+        let enemy_move = step_toward(next.enemy, next.player);
+        if enemy_move == next.player {
+            resolve_attack(&mut next.player_hp, rng);
+        } else if next.is_walkable(enemy_move) {
+            next.enemy = enemy_move;
+        }
+    }
+
     next
 }
 
@@ -334,11 +429,28 @@ mod tests {
         }
     }
 
+    /// A tiny hand-built 5x1 corridor, independent of procedural generation,
+    /// with the enemy placed two tiles right of the player and no wall
+    /// between them — used to exercise movement/combat in isolation.
+    fn corridor_state() -> GameState {
+        GameState {
+            width: 5,
+            height: 1,
+            tiles: vec![Tile::Floor; 5],
+            player: Position { x: 1, y: 0 },
+            player_hp: PLAYER_STARTING_HP,
+            enemy: Position { x: 3, y: 0 },
+            enemy_hp: ENEMY_STARTING_HP,
+            staircase: Position { x: 4, y: 0 },
+        }
+    }
+
     #[test]
     fn step_moves_player_into_open_floor() {
         let state = generate_level(0);
         let start = state.player;
-        let next = step(&state, PlayerAction::Move(Direction::Right));
+        let mut rng = StdRng::seed_from_u64(0);
+        let next = step(&state, PlayerAction::Move(Direction::Right), &mut rng);
         assert_eq!(
             next.player,
             Position {
@@ -367,10 +479,14 @@ mod tests {
                 Tile::Wall,
             ],
             player: Position { x: 1, y: 1 },
+            player_hp: PLAYER_STARTING_HP,
+            enemy: Position { x: 1, y: 1 },
+            enemy_hp: 0,
             staircase: Position { x: 1, y: 1 },
         };
         let before = state.player;
-        let after = step(&state, PlayerAction::Move(Direction::Right));
+        let mut rng = StdRng::seed_from_u64(0);
+        let after = step(&state, PlayerAction::Move(Direction::Right), &mut rng);
         assert_eq!(after.player, before);
     }
 
@@ -382,6 +498,9 @@ mod tests {
             height: 1,
             tiles: vec![Tile::Floor],
             player: Position { x: 0, y: 0 },
+            player_hp: PLAYER_STARTING_HP,
+            enemy: Position { x: 0, y: 0 },
+            enemy_hp: 0,
             staircase: Position { x: 0, y: 0 },
         };
         for direction in [
@@ -390,8 +509,131 @@ mod tests {
             Direction::Left,
             Direction::Right,
         ] {
-            let after = step(&state, PlayerAction::Move(direction));
+            let mut rng = StdRng::seed_from_u64(0);
+            let after = step(&state, PlayerAction::Move(direction), &mut rng);
             assert_eq!(after.player, state.player);
         }
+    }
+
+    #[test]
+    fn generated_level_places_a_living_enemy_on_floor_distinct_from_player_and_staircase() {
+        // Includes seeds 1_986_938 and 1_988_033, which produce rooms whose
+        // centers coincide with the entrance and staircase respectively —
+        // regression coverage for the room-center-collision fallback.
+        let seeds = (0..2000u64).chain([1_986_938, 1_988_033]);
+        for seed in seeds {
+            let state = generate_level(seed);
+            assert_eq!(state.tile_at(state.enemy), Some(Tile::Floor));
+            assert!(state.enemy_hp > 0);
+            assert_ne!(
+                state.enemy, state.player,
+                "seed {seed} placed the enemy on the player"
+            );
+            assert_ne!(
+                state.enemy, state.staircase,
+                "seed {seed} placed the enemy on the staircase"
+            );
+        }
+    }
+
+    #[test]
+    fn step_moves_enemy_one_tile_toward_the_player() {
+        let state = corridor_state();
+        let mut rng = StdRng::seed_from_u64(0);
+        // Move the player away from the enemy so this turn's enemy phase is
+        // a plain chase step, not a bump-attack.
+        let next = step(&state, PlayerAction::Move(Direction::Left), &mut rng);
+        assert_eq!(next.enemy, Position { x: 2, y: 0 });
+    }
+
+    #[test]
+    fn moving_into_the_enemy_triggers_combat_instead_of_movement() {
+        let mut state = corridor_state();
+        state.enemy = Position { x: 2, y: 0 }; // adjacent to the player
+        let mut rng = StdRng::seed_from_u64(1);
+        let next = step(&state, PlayerAction::Move(Direction::Right), &mut rng);
+        // The player never occupies the enemy's tile: either the enemy took
+        // damage (hit) or it didn't (miss), but the player stayed put.
+        assert_eq!(next.player, state.player);
+        assert!(next.enemy_hp <= state.enemy_hp);
+    }
+
+    #[test]
+    fn dead_enemy_does_not_act_or_block_movement() {
+        let mut state = corridor_state();
+        state.enemy = Position { x: 2, y: 0 }; // adjacent to the player
+        state.enemy_hp = 0;
+        let mut rng = StdRng::seed_from_u64(0);
+        let next = step(&state, PlayerAction::Move(Direction::Right), &mut rng);
+        assert_eq!(next.player, Position { x: 2, y: 0 });
+        assert_eq!(next.enemy, state.enemy);
+        assert_eq!(next.enemy_hp, 0);
+    }
+
+    #[test]
+    fn enemy_bump_attacking_the_player_never_moves_the_enemy_onto_the_player() {
+        // Default corridor: player at x=1, enemy at x=3. Moving right steps
+        // the player to x=2 (not onto the enemy), leaving the enemy exactly
+        // one tile away — its chase step would land on the player, so it
+        // must resolve as a bump-attack rather than a move.
+        let state = corridor_state();
+        let mut rng = StdRng::seed_from_u64(2);
+        let next = step(&state, PlayerAction::Move(Direction::Right), &mut rng);
+        assert_eq!(next.player, Position { x: 2, y: 0 });
+        assert_eq!(
+            next.enemy, state.enemy,
+            "enemy must not move onto the player"
+        );
+        assert!(next.player_hp <= state.player_hp);
+    }
+
+    #[test]
+    fn combat_resolution_never_damages_on_a_miss_and_stays_within_damage_bounds() {
+        for seed in 0..2000u64 {
+            let mut rng = StdRng::seed_from_u64(seed);
+            let mut hp = 100;
+            resolve_attack(&mut hp, &mut rng);
+            let damage = 100 - hp;
+            assert!(
+                damage == 0 || (MIN_DAMAGE..=MAX_DAMAGE).contains(&damage),
+                "seed {seed} produced out-of-range damage {damage}"
+            );
+        }
+    }
+
+    #[test]
+    fn combat_resolution_hits_and_misses_across_seeds() {
+        let (mut hits, mut misses) = (0, 0);
+        for seed in 0..2000u64 {
+            let mut rng = StdRng::seed_from_u64(seed);
+            let mut hp = 100;
+            resolve_attack(&mut hp, &mut rng);
+            if hp < 100 {
+                hits += 1;
+            } else {
+                misses += 1;
+            }
+        }
+        assert!(hits > 0, "expected at least one hit across 2000 seeds");
+        assert!(misses > 0, "expected at least one miss across 2000 seeds");
+    }
+
+    #[test]
+    fn step_toward_moves_along_the_axis_with_greater_distance() {
+        let from = Position { x: 0, y: 0 };
+        assert_eq!(
+            step_toward(from, Position { x: 5, y: 1 }),
+            Position { x: 1, y: 0 }
+        );
+        assert_eq!(
+            step_toward(from, Position { x: 1, y: 5 }),
+            Position { x: 0, y: 1 }
+        );
+    }
+
+    #[test]
+    fn step_toward_stands_still_when_already_at_the_target() {
+        let pos = Position { x: 2, y: 2 };
+        assert_eq!(step_toward(pos, pos), pos);
     }
 }
