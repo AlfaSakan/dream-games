@@ -11,9 +11,9 @@ _pattern game:
         echo "just: no such game crate 'crates/{{game}}'" >&2
         exit 1
     fi
-    if grep -qE '^bevy\s*=' "$manifest"; then
+    if grep -qE '^bevy(\.[A-Za-z0-9_-]+)?[[:space:]]*=' "$manifest"; then
         echo standalone
-    elif grep -qE '^axum\s*=' "$manifest"; then
+    elif grep -qE '^axum(\.[A-Za-z0-9_-]+)?[[:space:]]*=' "$manifest"; then
         echo authoritative
     else
         echo "just: crates/{{game}}/Cargo.toml depends on neither bevy nor axum" >&2
@@ -31,7 +31,7 @@ run game:
         cargo run -p {{game}}
     fi
 
-# Build a game for release: cargo build for an Authoritative Game, a Trunk
+# Build a game: cargo build for an Authoritative Game, a release Trunk
 # wasm/HTML bundle (via the crate's own Trunk.toml) for a Standalone Game.
 build game:
     #!/usr/bin/env bash
