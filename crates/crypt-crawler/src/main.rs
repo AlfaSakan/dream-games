@@ -14,7 +14,7 @@ struct PlayerGlyph;
 fn main() {
     App::new()
         .insert_resource(ClearColor(Color::srgb(0.1, 0.1, 0.15)))
-        .insert_resource(Level(generate_level()))
+        .insert_resource(Level(generate_level(rand::random())))
         .add_plugins(DefaultPlugins.set(WindowPlugin {
             primary_window: Some(Window {
                 title: "Crypt Crawler".into(),
@@ -52,6 +52,7 @@ fn spawn_level(mut commands: Commands, level: Res<Level>) {
             let (glyph, color) = match state.tiles[idx] {
                 Tile::Wall => ("#", Color::srgb(0.5, 0.5, 0.55)),
                 Tile::Floor => (".", Color::srgb(0.3, 0.3, 0.35)),
+                Tile::Staircase => (">", Color::srgb(0.9, 0.8, 0.2)),
             };
             commands.spawn((
                 Text2d::new(glyph),
