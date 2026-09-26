@@ -80,6 +80,13 @@ pub struct GameState {
     pub enemy: Position,
     // Reaching zero means the enemy is defeated.
     pub enemy_hp: i32,
+    /// Damage dealt to the player by the turn that produced this state, or 0
+    /// when nothing landed. Rendering-only signal: the Bevy layer reads it to
+    /// trigger hit feedback, and it is reset at the start of every turn.
+    pub player_damage_taken: i32,
+    /// Damage dealt to the enemy by the turn that produced this state, or 0
+    /// when nothing landed. See `player_damage_taken`.
+    pub enemy_damage_taken: i32,
     pub staircase: Position,
     pub status: Status,
 }
@@ -227,6 +234,8 @@ pub fn generate_level(seed: u64) -> GameState {
         player_hp: PLAYER_STARTING_HP,
         enemy,
         enemy_hp: ENEMY_STARTING_HP,
+        player_damage_taken: 0,
+        enemy_damage_taken: 0,
         staircase,
         status: Status::Playing,
     }
@@ -260,10 +269,15 @@ fn find_floor_tile_other_than(
 }
 
 /// Rolls a hit-chance check, then a damage-range roll on hit, applying
-/// damage to `target_hp`. Applies no damage on a miss.
-fn resolve_attack(target_hp: &mut i32, rng: &mut impl Rng) {
+/// damage to `target_hp`. Applies no damage on a miss. Returns the damage
+/// dealt — 0 on a miss.
+fn resolve_attack(target_hp: &mut i32, rng: &mut impl Rng) -> i32 {
     if rng.gen_bool(HIT_CHANCE) {
-        *target_hp -= rng.gen_range(MIN_DAMAGE..=MAX_DAMAGE);
+        let damage = rng.gen_range(MIN_DAMAGE..=MAX_DAMAGE);
+        *target_hp -= damage;
+        damage
+    } else {
+        0
     }
 }
 
@@ -302,10 +316,15 @@ fn step_toward(from: Position, to: Position) -> Position {
 /// `Playing`) is returned unchanged — a finished run cannot take more turns.
 pub fn step(state: &GameState, action: PlayerAction, rng: &mut impl Rng) -> GameState {
     if state.status != Status::Playing {
-        return state.clone();
+        let mut unchanged = state.clone();
+        unchanged.player_damage_taken = 0;
+        unchanged.enemy_damage_taken = 0;
+        return unchanged;
     }
 
     let mut next = state.clone();
+    next.player_damage_taken = 0;
+    next.enemy_damage_taken = 0;
     let PlayerAction::Move(direction) = action;
     let (dx, dy) = direction.delta();
     let candidate = Position {
@@ -314,7 +333,7 @@ pub fn step(state: &GameState, action: PlayerAction, rng: &mut impl Rng) -> Game
     };
 
     if next.enemy_hp > 0 && candidate == next.enemy {
-        resolve_attack(&mut next.enemy_hp, rng);
+        next.enemy_damage_taken = resolve_attack(&mut next.enemy_hp, rng);
     } else if state.is_walkable(candidate) {
         next.player = candidate;
     }
@@ -322,7 +341,7 @@ pub fn step(state: &GameState, action: PlayerAction, rng: &mut impl Rng) -> Game
     if next.enemy_hp > 0 {
         let enemy_move = step_toward(next.enemy, next.player);
         if enemy_move == next.player {
-            resolve_attack(&mut next.player_hp, rng);
+            next.player_damage_taken = resolve_attack(&mut next.player_hp, rng);
         } else if next.is_walkable(enemy_move) {
             next.enemy = enemy_move;
         }
@@ -466,6 +485,8 @@ mod tests {
             player_hp: PLAYER_STARTING_HP,
             enemy: Position { x: 3, y: 0 },
             enemy_hp: ENEMY_STARTING_HP,
+            player_damage_taken: 0,
+            enemy_damage_taken: 0,
             staircase: Position { x: 4, y: 0 },
             status: Status::Playing,
         }
@@ -508,6 +529,8 @@ mod tests {
             player_hp: PLAYER_STARTING_HP,
             enemy: Position { x: 1, y: 1 },
             enemy_hp: 0,
+            player_damage_taken: 0,
+            enemy_damage_taken: 0,
             staircase: Position { x: 1, y: 1 },
             status: Status::Playing,
         };
@@ -528,6 +551,8 @@ mod tests {
             player_hp: PLAYER_STARTING_HP,
             enemy: Position { x: 0, y: 0 },
             enemy_hp: 0,
+            player_damage_taken: 0,
+            enemy_damage_taken: 0,
             staircase: Position { x: 0, y: 0 },
             status: Status::Playing,
         };
@@ -620,8 +645,12 @@ mod tests {
         for seed in 0..2000u64 {
             let mut rng = StdRng::seed_from_u64(seed);
             let mut hp = 100;
-            resolve_attack(&mut hp, &mut rng);
-            let damage = 100 - hp;
+            let damage = resolve_attack(&mut hp, &mut rng);
+            assert_eq!(
+                damage,
+                100 - hp,
+                "seed {seed} reported damage inconsistent with the HP it removed"
+            );
             assert!(
                 damage == 0 || (MIN_DAMAGE..=MAX_DAMAGE).contains(&damage),
                 "seed {seed} produced out-of-range damage {damage}"
@@ -635,8 +664,7 @@ mod tests {
         for seed in 0..2000u64 {
             let mut rng = StdRng::seed_from_u64(seed);
             let mut hp = 100;
-            resolve_attack(&mut hp, &mut rng);
-            if hp < 100 {
+            if resolve_attack(&mut hp, &mut rng) > 0 {
                 hits += 1;
             } else {
                 misses += 1;
@@ -644,6 +672,53 @@ mod tests {
         }
         assert!(hits > 0, "expected at least one hit across 2000 seeds");
         assert!(misses > 0, "expected at least one miss across 2000 seeds");
+    }
+
+    #[test]
+    fn step_reports_damage_dealt_to_the_correct_side() {
+        // Player at x=1 with the enemy adjacent at x=2: moving right
+        // bump-attacks the enemy, and the enemy's own chase step then lands
+        // on the player, so a single turn can damage either side, both, or
+        // neither depending on the rolls. Across seeds, every reported
+        // damage figure must equal the HP that side actually lost.
+        let mut state = corridor_state();
+        state.enemy = Position { x: 2, y: 0 };
+
+        let (mut player_hits, mut enemy_hits) = (0, 0);
+        for seed in 0..1000u64 {
+            let mut rng = StdRng::seed_from_u64(seed);
+            let next = step(&state, PlayerAction::Move(Direction::Right), &mut rng);
+            assert_eq!(
+                next.enemy_damage_taken,
+                state.enemy_hp - next.enemy_hp,
+                "seed {seed} misreported enemy damage"
+            );
+            assert_eq!(
+                next.player_damage_taken,
+                state.player_hp - next.player_hp,
+                "seed {seed} misreported player damage"
+            );
+            if next.player_damage_taken > 0 {
+                player_hits += 1;
+            }
+            if next.enemy_damage_taken > 0 {
+                enemy_hits += 1;
+            }
+        }
+        assert!(player_hits > 0, "expected the player to be hit at least once");
+        assert!(enemy_hits > 0, "expected the enemy to be hit at least once");
+    }
+
+    #[test]
+    fn step_reports_no_damage_once_the_run_has_ended() {
+        let mut state = corridor_state();
+        state.status = Status::Died;
+        state.player_damage_taken = 3;
+        state.enemy_damage_taken = 2;
+        let mut rng = StdRng::seed_from_u64(0);
+        let next = step(&state, PlayerAction::Move(Direction::Right), &mut rng);
+        assert_eq!(next.player_damage_taken, 0);
+        assert_eq!(next.enemy_damage_taken, 0);
     }
 
     #[test]
@@ -680,6 +755,8 @@ mod tests {
             player_hp: 1,
             enemy: Position { x: 3, y: 0 },
             enemy_hp: ENEMY_STARTING_HP,
+            player_damage_taken: 0,
+            enemy_damage_taken: 0,
             staircase: Position { x: 0, y: 0 },
             status: Status::Playing,
         };
@@ -709,6 +786,8 @@ mod tests {
             player_hp: PLAYER_STARTING_HP,
             enemy: Position { x: 0, y: 0 },
             enemy_hp: 0,
+            player_damage_taken: 0,
+            enemy_damage_taken: 0,
             staircase: Position { x: 2, y: 0 },
             status: Status::Playing,
         };
@@ -733,6 +812,8 @@ mod tests {
             player_hp: 1,
             enemy: Position { x: 3, y: 0 },
             enemy_hp: ENEMY_STARTING_HP,
+            player_damage_taken: 0,
+            enemy_damage_taken: 0,
             staircase: Position { x: 2, y: 0 },
             status: Status::Playing,
         };
@@ -768,6 +849,8 @@ mod tests {
             player_hp: 0,
             enemy: Position { x: 2, y: 0 },
             enemy_hp: ENEMY_STARTING_HP,
+            player_damage_taken: 0,
+            enemy_damage_taken: 0,
             staircase: Position { x: 0, y: 0 },
             status: Status::Died,
         };

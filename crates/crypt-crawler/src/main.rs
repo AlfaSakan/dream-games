@@ -11,6 +11,22 @@ const HP_BAR_WIDTH: f32 = TILE_SIZE * 0.9;
 const HP_BAR_HEIGHT: f32 = 4.0;
 const HP_BAR_Y_OFFSET: f32 = TILE_SIZE * 0.65;
 
+const PLAYER_GLYPH_COLOR: Color = Color::srgb(1.0, 0.9, 0.2);
+const ENEMY_GLYPH_COLOR: Color = Color::srgb(0.9, 0.2, 0.2);
+const PLAYER_HP_FG_COLOR: Color = Color::srgb(0.2, 0.9, 0.3);
+const ENEMY_HP_FG_COLOR: Color = Color::srgb(0.9, 0.2, 0.2);
+
+/// Colour a glyph / HP bar is tinted with for the brief moment after its
+/// owner takes damage, before it returns to its base colour.
+const FLASH_COLOR: Color = Color::WHITE;
+const FLASH_DURATION: f32 = 0.15;
+
+const DAMAGE_TEXT_COLOR: Color = Color::srgb(1.0, 0.25, 0.25);
+const DAMAGE_TEXT_DURATION: f32 = 0.75;
+const DAMAGE_TEXT_FONT_SIZE: f32 = TILE_SIZE * 0.75;
+/// How far, in world units per second, a floating damage number drifts up.
+const RISE_SPEED: f32 = 24.0;
+
 #[derive(Resource)]
 struct Level(GameState);
 
@@ -34,6 +50,24 @@ struct EnemyHpBarFg;
 
 #[derive(Component)]
 struct RestartScreenGlyph;
+
+/// Tints whatever it is attached to (a glyph's `TextColor` or an HP bar's
+/// `Sprite`) with `FLASH_COLOR` for the length of `timer`, then restores
+/// `base_color` and removes itself. Re-inserting it on an entity that is
+/// already flashing simply restarts the timer.
+#[derive(Component)]
+struct DamageFlash {
+    timer: Timer,
+    base_color: Color,
+}
+
+/// A "-N" number that drifts upward and fades out. It is an independent
+/// entity rather than a child of the damaged character, so it survives —
+/// and keeps animating — even when a killing blow hides the enemy's glyph.
+#[derive(Component)]
+struct FloatingDamageText {
+    timer: Timer,
+}
 
 /// Tags a tile-background glyph with the index into `GameState.tiles` it
 /// renders. `generate_level` always produces a `GRID_WIDTH`x`GRID_HEIGHT`
@@ -71,6 +105,10 @@ fn main() {
             )
                 .chain(),
         )
+        // Deliberately outside the chain above: those systems only do work on
+        // a state change, whereas these two must advance their timers on
+        // every frame.
+        .add_systems(Update, (tick_damage_flash, animate_floating_damage_text))
         .run();
 }
 
@@ -124,7 +162,7 @@ fn spawn_level(mut commands: Commands, level: Res<Level>) {
             font_size: TILE_SIZE,
             ..default()
         },
-        TextColor(Color::srgb(1.0, 0.9, 0.2)),
+        TextColor(PLAYER_GLYPH_COLOR),
         Transform::from_translation(tile_translation(state.player.x, state.player.y, state)),
         PlayerGlyph,
     ));
@@ -135,7 +173,7 @@ fn spawn_level(mut commands: Commands, level: Res<Level>) {
             font_size: TILE_SIZE,
             ..default()
         },
-        TextColor(Color::srgb(0.9, 0.2, 0.2)),
+        TextColor(ENEMY_GLYPH_COLOR),
         Transform::from_translation(tile_translation(state.enemy.x, state.enemy.y, state)),
         EnemyGlyph,
     ));
@@ -143,7 +181,7 @@ fn spawn_level(mut commands: Commands, level: Res<Level>) {
     spawn_hp_bar(
         &mut commands,
         hp_bar_translation(state.player.x, state.player.y, state),
-        Color::srgb(0.2, 0.9, 0.3),
+        PLAYER_HP_FG_COLOR,
         PlayerHpBarBg,
         PlayerHpBarFg,
     );
@@ -151,7 +189,7 @@ fn spawn_level(mut commands: Commands, level: Res<Level>) {
     spawn_hp_bar(
         &mut commands,
         hp_bar_translation(state.enemy.x, state.enemy.y, state),
-        Color::srgb(0.9, 0.2, 0.2),
+        ENEMY_HP_FG_COLOR,
         EnemyHpBarBg,
         EnemyHpBarFg,
     );
@@ -203,8 +241,42 @@ fn spawn_restart_screen(mut commands: Commands) {
     ));
 }
 
+/// Spawns a "-{amount}" number just above `origin`, on its own entity so it
+/// outlives the character that took the hit.
+fn spawn_floating_damage_text(commands: &mut Commands, origin: Vec3, amount: i32) {
+    commands.spawn((
+        Text2d::new(format!("-{amount}")),
+        TextFont {
+            font_size: DAMAGE_TEXT_FONT_SIZE,
+            ..default()
+        },
+        TextColor(DAMAGE_TEXT_COLOR),
+        // z = 2.0 keeps the number in front of both the glyphs and HP bars.
+        Transform::from_translation(origin + Vec3::new(0.0, HP_BAR_Y_OFFSET, 2.0)),
+        FloatingDamageText {
+            timer: Timer::from_seconds(DAMAGE_TEXT_DURATION, TimerMode::Once),
+        },
+    ));
+}
+
+fn flash(commands: &mut Commands, entity: Entity, base_color: Color) {
+    commands.entity(entity).insert(DamageFlash {
+        timer: Timer::from_seconds(FLASH_DURATION, TimerMode::Once),
+        base_color,
+    });
+}
+
 #[allow(clippy::needless_pass_by_value)] // Bevy systems require Res<T> by value, not &Res<T>
-fn handle_input(keyboard: Res<ButtonInput<KeyCode>>, mut level: ResMut<Level>) {
+#[allow(clippy::type_complexity)] // Bevy query filters read clearest inline here
+fn handle_input(
+    keyboard: Res<ButtonInput<KeyCode>>,
+    mut level: ResMut<Level>,
+    mut commands: Commands,
+    player_glyph: Query<Entity, With<PlayerGlyph>>,
+    enemy_glyph: Query<Entity, With<EnemyGlyph>>,
+    player_hp_fg: Query<Entity, With<PlayerHpBarFg>>,
+    enemy_hp_fg: Query<Entity, With<EnemyHpBarFg>>,
+) {
     if level.0.status != Status::Playing {
         return;
     }
@@ -222,11 +294,103 @@ fn handle_input(keyboard: Res<ButtonInput<KeyCode>>, mut level: ResMut<Level>) {
     };
 
     if let Some(direction) = direction {
-        level.0 = step(
+        let next = step(
             &level.0,
             PlayerAction::Move(direction),
             &mut rand::thread_rng(),
         );
+
+        // Hit feedback is driven off `next`, so damage numbers appear at the
+        // post-turn positions — including on a killing blow, where the
+        // enemy's glyph is about to be hidden.
+        if next.player_damage_taken > 0 {
+            if let Ok(entity) = player_glyph.single() {
+                flash(&mut commands, entity, PLAYER_GLYPH_COLOR);
+            }
+            if let Ok(entity) = player_hp_fg.single() {
+                flash(&mut commands, entity, PLAYER_HP_FG_COLOR);
+            }
+            spawn_floating_damage_text(
+                &mut commands,
+                tile_translation(next.player.x, next.player.y, &next),
+                next.player_damage_taken,
+            );
+        }
+
+        if next.enemy_damage_taken > 0 {
+            if let Ok(entity) = enemy_glyph.single() {
+                flash(&mut commands, entity, ENEMY_GLYPH_COLOR);
+            }
+            if let Ok(entity) = enemy_hp_fg.single() {
+                flash(&mut commands, entity, ENEMY_HP_FG_COLOR);
+            }
+            spawn_floating_damage_text(
+                &mut commands,
+                tile_translation(next.enemy.x, next.enemy.y, &next),
+                next.enemy_damage_taken,
+            );
+        }
+
+        level.0 = next;
+    }
+}
+
+/// Holds flashing entities at `FLASH_COLOR` until their timer elapses, then
+/// restores the base colour and drops the component. One query covers both
+/// kinds of target: text glyphs carry `TextColor`, HP bars carry `Sprite`.
+#[allow(clippy::needless_pass_by_value)] // Bevy systems require Res<T> by value, not &Res<T>
+#[allow(clippy::type_complexity)] // Bevy query filters read clearest inline here
+fn tick_damage_flash(
+    time: Res<Time>,
+    mut commands: Commands,
+    mut query: Query<(
+        Entity,
+        &mut DamageFlash,
+        Option<&mut TextColor>,
+        Option<&mut Sprite>,
+    )>,
+) {
+    for (entity, mut flash, text_color, sprite) in &mut query {
+        flash.timer.tick(time.delta());
+        let finished = flash.timer.finished();
+        let color = if finished {
+            flash.base_color
+        } else {
+            FLASH_COLOR
+        };
+        if let Some(mut text_color) = text_color {
+            text_color.0 = color;
+        }
+        if let Some(mut sprite) = sprite {
+            sprite.color = color;
+        }
+        if finished {
+            commands.entity(entity).remove::<DamageFlash>();
+        }
+    }
+}
+
+/// Drifts each floating damage number upward and fades it out over its
+/// lifetime, despawning it once the timer elapses.
+#[allow(clippy::needless_pass_by_value)] // Bevy systems require Res<T> by value, not &Res<T>
+fn animate_floating_damage_text(
+    time: Res<Time>,
+    mut commands: Commands,
+    mut query: Query<(
+        Entity,
+        &mut FloatingDamageText,
+        &mut Transform,
+        &mut TextColor,
+    )>,
+) {
+    for (entity, mut floating, mut transform, mut color) in &mut query {
+        floating.timer.tick(time.delta());
+        if floating.timer.finished() {
+            commands.entity(entity).despawn();
+            continue;
+        }
+        transform.translation.y += RISE_SPEED * time.delta_secs();
+        color.0 = DAMAGE_TEXT_COLOR.with_alpha(floating.timer.fraction_remaining());
     }
 }
 
