@@ -48,6 +48,17 @@ pub enum Direction {
     Right,
 }
 
+/// Whether the current run is still in progress, or has ended and is
+/// awaiting a restart. `step` never mutates `status` back to `Playing` —
+/// only `generate_level` produces a `Playing` state; death and reaching the
+/// staircase both end the run (see issue #12).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Status {
+    Playing,
+    Died,
+    Descended,
+}
+
 impl Direction {
     fn delta(self) -> (i32, i32) {
         match self {
@@ -67,14 +78,10 @@ pub struct GameState {
     pub player: Position,
     pub player_hp: i32,
     pub enemy: Position,
-    // Reaching zero means the enemy is defeated; run-ending on player_hp
-    // reaching zero is out of scope here (see issue #12).
+    // Reaching zero means the enemy is defeated.
     pub enemy_hp: i32,
-    // Not yet read by the Bevy shell — reaching it isn't wired to anything
-    // this ticket covers, but it's already the tile that renders as `>` and
-    // is exercised by the connectivity tests below.
-    #[allow(dead_code)]
     pub staircase: Position,
+    pub status: Status,
 }
 
 impl GameState {
@@ -221,6 +228,7 @@ pub fn generate_level(seed: u64) -> GameState {
         enemy,
         enemy_hp: ENEMY_STARTING_HP,
         staircase,
+        status: Status::Playing,
     }
 }
 
@@ -285,7 +293,18 @@ fn step_toward(from: Position, to: Position) -> Position {
 /// if still alive, the enemy takes its turn: it moves one tile toward the
 /// player, or bump-attacks the player if that step would land on them.
 /// Movement into a wall or out of bounds leaves the mover in place.
+///
+/// Once the player's HP reaches zero or below, `status` becomes `Died`; if
+/// the player reaches the staircase, `status` becomes `Descended`. A
+/// same-turn kill takes precedence over descending — permadeath is
+/// terminal even if the player reached the stairs before the enemy's
+/// counterattack landed. A `state` that has already ended (`status` is not
+/// `Playing`) is returned unchanged — a finished run cannot take more turns.
 pub fn step(state: &GameState, action: PlayerAction, rng: &mut impl Rng) -> GameState {
+    if state.status != Status::Playing {
+        return state.clone();
+    }
+
     let mut next = state.clone();
     let PlayerAction::Move(direction) = action;
     let (dx, dy) = direction.delta();
@@ -307,6 +326,12 @@ pub fn step(state: &GameState, action: PlayerAction, rng: &mut impl Rng) -> Game
         } else if next.is_walkable(enemy_move) {
             next.enemy = enemy_move;
         }
+    }
+
+    if next.player_hp <= 0 {
+        next.status = Status::Died;
+    } else if next.player == next.staircase {
+        next.status = Status::Descended;
     }
 
     next
@@ -442,6 +467,7 @@ mod tests {
             enemy: Position { x: 3, y: 0 },
             enemy_hp: ENEMY_STARTING_HP,
             staircase: Position { x: 4, y: 0 },
+            status: Status::Playing,
         }
     }
 
@@ -483,6 +509,7 @@ mod tests {
             enemy: Position { x: 1, y: 1 },
             enemy_hp: 0,
             staircase: Position { x: 1, y: 1 },
+            status: Status::Playing,
         };
         let before = state.player;
         let mut rng = StdRng::seed_from_u64(0);
@@ -502,6 +529,7 @@ mod tests {
             enemy: Position { x: 0, y: 0 },
             enemy_hp: 0,
             staircase: Position { x: 0, y: 0 },
+            status: Status::Playing,
         };
         for direction in [
             Direction::Up,
@@ -635,5 +663,118 @@ mod tests {
     fn step_toward_stands_still_when_already_at_the_target() {
         let pos = Position { x: 2, y: 2 };
         assert_eq!(step_toward(pos, pos), pos);
+    }
+
+    #[test]
+    fn step_sets_died_when_player_hp_reaches_zero() {
+        // A 4-tile corridor: player one HP from death, enemy two tiles away.
+        // Moving right leaves the enemy exactly one tile from the player's
+        // new position, so its chase step lands on the player — a
+        // bump-attack. Search for a seed that rolls a hit, isolating "enemy
+        // attack kills player" from any other path.
+        let state = GameState {
+            width: 4,
+            height: 1,
+            tiles: vec![Tile::Floor; 4],
+            player: Position { x: 1, y: 0 },
+            player_hp: 1,
+            enemy: Position { x: 3, y: 0 },
+            enemy_hp: ENEMY_STARTING_HP,
+            staircase: Position { x: 0, y: 0 },
+            status: Status::Playing,
+        };
+        let seed = (0..1000u64)
+            .find(|&seed| {
+                let mut rng = StdRng::seed_from_u64(seed);
+                let next = step(&state, PlayerAction::Move(Direction::Right), &mut rng);
+                next.status == Status::Died
+            })
+            .expect("expected at least one seed in range to produce a killing hit");
+
+        let mut rng = StdRng::seed_from_u64(seed);
+        let next = step(&state, PlayerAction::Move(Direction::Right), &mut rng);
+        assert_eq!(next.status, Status::Died);
+        assert!(next.player_hp <= 0);
+    }
+
+    #[test]
+    fn step_sets_descended_when_player_reaches_the_staircase() {
+        // Enemy already defeated, so combat is fully bypassed — isolates the
+        // staircase transition from any rng-dependent combat outcome.
+        let state = GameState {
+            width: 3,
+            height: 1,
+            tiles: vec![Tile::Floor, Tile::Floor, Tile::Staircase],
+            player: Position { x: 1, y: 0 },
+            player_hp: PLAYER_STARTING_HP,
+            enemy: Position { x: 0, y: 0 },
+            enemy_hp: 0,
+            staircase: Position { x: 2, y: 0 },
+            status: Status::Playing,
+        };
+        let mut rng = StdRng::seed_from_u64(0);
+        let next = step(&state, PlayerAction::Move(Direction::Right), &mut rng);
+        assert_eq!(next.player, Position { x: 2, y: 0 });
+        assert_eq!(next.status, Status::Descended);
+    }
+
+    #[test]
+    fn died_takes_precedence_over_descended_in_the_same_turn() {
+        // Player steps onto the staircase; a separate, still-living enemy
+        // one tile further along then bump-attacks the player on its chase
+        // step. When that attack is a killing hit, status must resolve to
+        // Died, not Descended, even though the player reached the stairs
+        // this same turn.
+        let state = GameState {
+            width: 4,
+            height: 1,
+            tiles: vec![Tile::Floor, Tile::Floor, Tile::Staircase, Tile::Floor],
+            player: Position { x: 1, y: 0 },
+            player_hp: 1,
+            enemy: Position { x: 3, y: 0 },
+            enemy_hp: ENEMY_STARTING_HP,
+            staircase: Position { x: 2, y: 0 },
+            status: Status::Playing,
+        };
+        let seed = (0..1000u64)
+            .find(|&seed| {
+                let mut rng = StdRng::seed_from_u64(seed);
+                let next = step(&state, PlayerAction::Move(Direction::Right), &mut rng);
+                next.player == Position { x: 2, y: 0 } && next.status == Status::Died
+            })
+            .expect("expected at least one seed to produce a killing hit after descending");
+
+        let mut rng = StdRng::seed_from_u64(seed);
+        let next = step(&state, PlayerAction::Move(Direction::Right), &mut rng);
+        assert_eq!(
+            next.player,
+            Position { x: 2, y: 0 },
+            "player should have reached the staircase tile"
+        );
+        assert_eq!(
+            next.status,
+            Status::Died,
+            "a same-turn kill must take precedence over descending"
+        );
+    }
+
+    #[test]
+    fn step_is_a_no_op_once_the_run_has_ended() {
+        let state = GameState {
+            width: 3,
+            height: 1,
+            tiles: vec![Tile::Floor; 3],
+            player: Position { x: 1, y: 0 },
+            player_hp: 0,
+            enemy: Position { x: 2, y: 0 },
+            enemy_hp: ENEMY_STARTING_HP,
+            staircase: Position { x: 0, y: 0 },
+            status: Status::Died,
+        };
+        let mut rng = StdRng::seed_from_u64(0);
+        let next = step(&state, PlayerAction::Move(Direction::Left), &mut rng);
+        assert_eq!(next.player, state.player);
+        assert_eq!(next.enemy, state.enemy);
+        assert_eq!(next.status, Status::Died);
     }
 }
