@@ -11,6 +11,9 @@ struct Level(GameState);
 #[derive(Component)]
 struct PlayerGlyph;
 
+#[derive(Component)]
+struct EnemyGlyph;
+
 fn main() {
     App::new()
         .insert_resource(ClearColor(Color::srgb(0.1, 0.1, 0.15)))
@@ -23,7 +26,10 @@ fn main() {
             ..default()
         }))
         .add_systems(Startup, (spawn_camera, spawn_level))
-        .add_systems(Update, (handle_input, sync_player_glyph).chain())
+        .add_systems(
+            Update,
+            (handle_input, sync_player_glyph, sync_enemy_glyph).chain(),
+        )
         .run();
 }
 
@@ -76,6 +82,17 @@ fn spawn_level(mut commands: Commands, level: Res<Level>) {
         Transform::from_translation(tile_translation(state.player.x, state.player.y, state)),
         PlayerGlyph,
     ));
+
+    commands.spawn((
+        Text2d::new("e"),
+        TextFont {
+            font_size: TILE_SIZE,
+            ..default()
+        },
+        TextColor(Color::srgb(0.9, 0.2, 0.2)),
+        Transform::from_translation(tile_translation(state.enemy.x, state.enemy.y, state)),
+        EnemyGlyph,
+    ));
 }
 
 #[allow(clippy::needless_pass_by_value)] // Bevy systems require Res<T> by value, not &Res<T>
@@ -93,7 +110,11 @@ fn handle_input(keyboard: Res<ButtonInput<KeyCode>>, mut level: ResMut<Level>) {
     };
 
     if let Some(direction) = direction {
-        level.0 = step(&level.0, PlayerAction::Move(direction));
+        level.0 = step(
+            &level.0,
+            PlayerAction::Move(direction),
+            &mut rand::thread_rng(),
+        );
     }
 }
 
@@ -106,4 +127,23 @@ fn sync_player_glyph(level: Res<Level>, mut query: Query<&mut Transform, With<Pl
         return;
     };
     transform.translation = tile_translation(level.0.player.x, level.0.player.y, &level.0);
+}
+
+#[allow(clippy::needless_pass_by_value)] // Bevy systems require Res<T> by value, not &Res<T>
+fn sync_enemy_glyph(
+    level: Res<Level>,
+    mut query: Query<(&mut Transform, &mut Visibility), With<EnemyGlyph>>,
+) {
+    if !level.is_changed() {
+        return;
+    }
+    let Ok((mut transform, mut visibility)) = query.single_mut() else {
+        return;
+    };
+    transform.translation = tile_translation(level.0.enemy.x, level.0.enemy.y, &level.0);
+    *visibility = if level.0.enemy_hp > 0 {
+        Visibility::Visible
+    } else {
+        Visibility::Hidden
+    };
 }
