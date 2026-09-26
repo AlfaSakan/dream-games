@@ -3,6 +3,7 @@ members = [
     "crates/shared",
     "crates/air-hockey",
     "crates/blackjack",
+    "crates/crypt-crawler",
     "crates/_template-standalone-game",
 ]
 # Keeps the template out of plain `cargo check`/`cargo test` at the workspace
@@ -10,7 +11,7 @@ members = [
 # and `workspace.lints`), but it is a scaffold crate (see issue #1's planned
 # `just new-game`), not a shipped game. Reach it explicitly with
 # `-p template-standalone-game` or `--workspace`.
-default-members = ["crates/shared", "crates/air-hockey", "crates/blackjack"]
+default-members = ["crates/shared", "crates/air-hockey", "crates/blackjack", "crates/crypt-crawler"]
 resolver = "2"
 
 [workspace.package]
