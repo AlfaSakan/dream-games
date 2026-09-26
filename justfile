@@ -91,4 +91,7 @@ new-game name:
     ' Cargo.toml > Cargo.toml.new
     mv Cargo.toml.new Cargo.toml
 
+    sed -i.bak "s#^default-members = \[\(.*\)\]#default-members = [\1, \"crates/$slug\"]#" Cargo.toml
+    rm -f Cargo.toml.bak
+
     echo "Created $dest (registered as workspace member \"crates/$slug\")"
