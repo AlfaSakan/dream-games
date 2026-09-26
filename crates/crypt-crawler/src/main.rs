@@ -1,9 +1,15 @@
 mod game;
 
 use bevy::prelude::*;
-use game::{Direction, GameState, PlayerAction, Status, Tile, generate_level, step};
+use game::{
+    Direction, ENEMY_STARTING_HP, GameState, PLAYER_STARTING_HP, PlayerAction, Status, Tile,
+    generate_level, step,
+};
 
 const TILE_SIZE: f32 = 24.0;
+const HP_BAR_WIDTH: f32 = TILE_SIZE * 0.9;
+const HP_BAR_HEIGHT: f32 = 4.0;
+const HP_BAR_Y_OFFSET: f32 = TILE_SIZE * 0.65;
 
 #[derive(Resource)]
 struct Level(GameState);
@@ -13,6 +19,18 @@ struct PlayerGlyph;
 
 #[derive(Component)]
 struct EnemyGlyph;
+
+#[derive(Component)]
+struct PlayerHpBarBg;
+
+#[derive(Component)]
+struct PlayerHpBarFg;
+
+#[derive(Component)]
+struct EnemyHpBarBg;
+
+#[derive(Component)]
+struct EnemyHpBarFg;
 
 #[derive(Component)]
 struct RestartScreenGlyph;
@@ -47,6 +65,8 @@ fn main() {
                 sync_tile_glyphs,
                 sync_player_glyph,
                 sync_enemy_glyph,
+                sync_player_hp_bar,
+                sync_enemy_hp_bar,
                 sync_restart_screen,
             )
                 .chain(),
@@ -118,6 +138,54 @@ fn spawn_level(mut commands: Commands, level: Res<Level>) {
         TextColor(Color::srgb(0.9, 0.2, 0.2)),
         Transform::from_translation(tile_translation(state.enemy.x, state.enemy.y, state)),
         EnemyGlyph,
+    ));
+
+    spawn_hp_bar(
+        &mut commands,
+        hp_bar_translation(state.player.x, state.player.y, state),
+        Color::srgb(0.2, 0.9, 0.3),
+        PlayerHpBarBg,
+        PlayerHpBarFg,
+    );
+
+    spawn_hp_bar(
+        &mut commands,
+        hp_bar_translation(state.enemy.x, state.enemy.y, state),
+        Color::srgb(0.9, 0.2, 0.2),
+        EnemyHpBarBg,
+        EnemyHpBarFg,
+    );
+}
+
+fn hp_bar_translation(x: i32, y: i32, state: &GameState) -> Vec3 {
+    tile_translation(x, y, state) + Vec3::new(0.0, HP_BAR_Y_OFFSET, 1.0)
+}
+
+fn spawn_hp_bar(
+    commands: &mut Commands,
+    translation: Vec3,
+    fg_color: Color,
+    bg_marker: impl Component,
+    fg_marker: impl Component,
+) {
+    commands.spawn((
+        Sprite {
+            color: Color::srgb(0.2, 0.2, 0.2),
+            custom_size: Some(Vec2::new(HP_BAR_WIDTH, HP_BAR_HEIGHT)),
+            ..default()
+        },
+        Transform::from_translation(translation),
+        bg_marker,
+    ));
+
+    commands.spawn((
+        Sprite {
+            color: fg_color,
+            custom_size: Some(Vec2::new(HP_BAR_WIDTH, HP_BAR_HEIGHT)),
+            ..default()
+        },
+        Transform::from_translation(translation + Vec3::new(0.0, 0.0, 0.1)),
+        fg_marker,
     ));
 }
 
@@ -205,6 +273,76 @@ fn sync_enemy_glyph(
     } else {
         Visibility::Hidden
     };
+}
+
+/// Shrinks the foreground bar's width to `hp / max_hp`, keeping its left
+/// edge aligned with the (fixed-width) background bar behind it.
+fn update_hp_bar_fg(sprite: &mut Sprite, transform: &mut Transform, base: Vec3, hp: i32, max_hp: i32) {
+    #[allow(clippy::cast_precision_loss)] // hp values are small integers, far below f32's mantissa
+    let fraction = (hp.max(0) as f32 / max_hp as f32).clamp(0.0, 1.0);
+    let scaled_width = HP_BAR_WIDTH * fraction;
+    sprite.custom_size = Some(Vec2::new(scaled_width, HP_BAR_HEIGHT));
+    transform.translation = base - Vec3::new((HP_BAR_WIDTH - scaled_width) / 2.0, 0.0, 0.0);
+}
+
+#[allow(clippy::needless_pass_by_value)] // Bevy systems require Res<T> by value, not &Res<T>
+#[allow(clippy::type_complexity)] // Bevy query filters read clearest inline here
+fn sync_player_hp_bar(
+    level: Res<Level>,
+    mut bg_query: Query<&mut Transform, (With<PlayerHpBarBg>, Without<PlayerHpBarFg>)>,
+    mut fg_query: Query<(&mut Sprite, &mut Transform), (With<PlayerHpBarFg>, Without<PlayerHpBarBg>)>,
+) {
+    if !level.is_changed() {
+        return;
+    }
+    let base = hp_bar_translation(level.0.player.x, level.0.player.y, &level.0);
+    if let Ok(mut bg_transform) = bg_query.single_mut() {
+        bg_transform.translation = base;
+    }
+    if let Ok((mut sprite, mut fg_transform)) = fg_query.single_mut() {
+        update_hp_bar_fg(
+            &mut sprite,
+            &mut fg_transform,
+            base + Vec3::new(0.0, 0.0, 0.1),
+            level.0.player_hp,
+            PLAYER_STARTING_HP,
+        );
+    }
+}
+
+#[allow(clippy::needless_pass_by_value)] // Bevy systems require Res<T> by value, not &Res<T>
+#[allow(clippy::type_complexity)] // Bevy query filters read clearest inline here
+fn sync_enemy_hp_bar(
+    level: Res<Level>,
+    mut bg_query: Query<(&mut Transform, &mut Visibility), (With<EnemyHpBarBg>, Without<EnemyHpBarFg>)>,
+    mut fg_query: Query<
+        (&mut Sprite, &mut Transform, &mut Visibility),
+        (With<EnemyHpBarFg>, Without<EnemyHpBarBg>),
+    >,
+) {
+    if !level.is_changed() {
+        return;
+    }
+    let base = hp_bar_translation(level.0.enemy.x, level.0.enemy.y, &level.0);
+    let visibility = if level.0.enemy_hp > 0 {
+        Visibility::Visible
+    } else {
+        Visibility::Hidden
+    };
+    if let Ok((mut bg_transform, mut bg_visibility)) = bg_query.single_mut() {
+        bg_transform.translation = base;
+        *bg_visibility = visibility;
+    }
+    if let Ok((mut sprite, mut fg_transform, mut fg_visibility)) = fg_query.single_mut() {
+        update_hp_bar_fg(
+            &mut sprite,
+            &mut fg_transform,
+            base + Vec3::new(0.0, 0.0, 0.1),
+            level.0.enemy_hp,
+            ENEMY_STARTING_HP,
+        );
+        *fg_visibility = visibility;
+    }
 }
 
 #[allow(clippy::needless_pass_by_value)] // Bevy systems require Res<T> by value, not &Res<T>

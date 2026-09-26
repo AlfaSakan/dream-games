@@ -16,8 +16,8 @@ const MAX_ROOMS: usize = 9;
 const MIN_ROOM_SIZE: i32 = 4;
 const MAX_ROOM_SIZE: i32 = 8;
 
-const PLAYER_STARTING_HP: i32 = 10;
-const ENEMY_STARTING_HP: i32 = 5;
+pub const PLAYER_STARTING_HP: i32 = 10;
+pub const ENEMY_STARTING_HP: i32 = 5;
 const HIT_CHANCE: f64 = 0.7;
 const MIN_DAMAGE: i32 = 1;
 const MAX_DAMAGE: i32 = 4;
