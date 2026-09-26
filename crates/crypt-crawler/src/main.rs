@@ -2,8 +2,8 @@ mod game;
 
 use bevy::prelude::*;
 use game::{
-    Direction, ENEMY_STARTING_HP, GameState, PLAYER_STARTING_HP, PlayerAction, Status, Tile,
-    generate_level, step,
+    Direction, ENEMY_CAP, GameState, PLAYER_STARTING_HP, PlayerAction, Status, Tile,
+    generate_level, generate_next_level, step,
 };
 
 const TILE_SIZE: f32 = 24.0;
@@ -36,6 +36,13 @@ struct PlayerGlyph;
 #[derive(Component)]
 struct EnemyGlyph;
 
+/// Tags a per-slot enemy glyph / HP bar entity with its index into
+/// `GameState.enemies`. A fixed pool of `ENEMY_CAP` slots is pre-spawned once
+/// (mirroring `TileGlyph`'s fixed-pool pattern) and hidden/repositioned per
+/// frame rather than spawned/despawned per level.
+#[derive(Component)]
+struct EnemyId(usize);
+
 #[derive(Component)]
 struct PlayerHpBarBg;
 
@@ -50,6 +57,9 @@ struct EnemyHpBarFg;
 
 #[derive(Component)]
 struct RestartScreenGlyph;
+
+#[derive(Component)]
+struct DepthHud;
 
 /// Tints whatever it is attached to (a glyph's `TextColor` or an HP bar's
 /// `Sprite`) with `FLASH_COLOR` for the length of `timer`, then restores
@@ -90,7 +100,10 @@ fn main() {
             }),
             ..default()
         }))
-        .add_systems(Startup, (spawn_camera, spawn_level, spawn_restart_screen))
+        .add_systems(
+            Startup,
+            (spawn_camera, spawn_level, spawn_restart_screen, spawn_hud),
+        )
         .add_systems(
             Update,
             (
@@ -102,6 +115,7 @@ fn main() {
                 sync_player_hp_bar,
                 sync_enemy_hp_bar,
                 sync_restart_screen,
+                sync_depth_hud,
             )
                 .chain(),
         )
@@ -167,16 +181,36 @@ fn spawn_level(mut commands: Commands, level: Res<Level>) {
         PlayerGlyph,
     ));
 
-    commands.spawn((
-        Text2d::new("e"),
-        TextFont {
-            font_size: TILE_SIZE,
-            ..default()
-        },
-        TextColor(ENEMY_GLYPH_COLOR),
-        Transform::from_translation(tile_translation(state.enemy.x, state.enemy.y, state)),
-        EnemyGlyph,
-    ));
+    for i in 0..ENEMY_CAP {
+        let (translation, visibility) = match state.enemies.get(i) {
+            Some(enemy) => (
+                tile_translation(enemy.position.x, enemy.position.y, state),
+                Visibility::Visible,
+            ),
+            None => (Vec3::ZERO, Visibility::Hidden),
+        };
+
+        commands.spawn((
+            Text2d::new("e"),
+            TextFont {
+                font_size: TILE_SIZE,
+                ..default()
+            },
+            TextColor(ENEMY_GLYPH_COLOR),
+            Transform::from_translation(translation),
+            visibility,
+            EnemyGlyph,
+            EnemyId(i),
+        ));
+
+        spawn_hp_bar(
+            &mut commands,
+            translation + Vec3::new(0.0, HP_BAR_Y_OFFSET, 1.0),
+            ENEMY_HP_FG_COLOR,
+            (EnemyHpBarBg, EnemyId(i)),
+            (EnemyHpBarFg, EnemyId(i)),
+        );
+    }
 
     spawn_hp_bar(
         &mut commands,
@@ -184,14 +218,6 @@ fn spawn_level(mut commands: Commands, level: Res<Level>) {
         PLAYER_HP_FG_COLOR,
         PlayerHpBarBg,
         PlayerHpBarFg,
-    );
-
-    spawn_hp_bar(
-        &mut commands,
-        hp_bar_translation(state.enemy.x, state.enemy.y, state),
-        ENEMY_HP_FG_COLOR,
-        EnemyHpBarBg,
-        EnemyHpBarFg,
     );
 }
 
@@ -203,8 +229,8 @@ fn spawn_hp_bar(
     commands: &mut Commands,
     translation: Vec3,
     fg_color: Color,
-    bg_marker: impl Component,
-    fg_marker: impl Component,
+    bg_marker: impl Bundle,
+    fg_marker: impl Bundle,
 ) {
     commands.spawn((
         Sprite {
@@ -225,6 +251,35 @@ fn spawn_hp_bar(
         Transform::from_translation(translation + Vec3::new(0.0, 0.0, 0.1)),
         fg_marker,
     ));
+}
+
+#[allow(clippy::cast_precision_loss)] // grid coords are tile counts, far below f32's 24-bit mantissa
+fn spawn_hud(mut commands: Commands) {
+    commands.spawn((
+        Text2d::new(format!("Depth: {}", game::STARTING_DEPTH)),
+        TextFont {
+            font_size: TILE_SIZE * 0.8,
+            ..default()
+        },
+        TextColor(Color::WHITE),
+        Transform::from_translation(Vec3::new(
+            -(game::GRID_WIDTH as f32) * TILE_SIZE / 2.0,
+            (game::GRID_HEIGHT as f32) * TILE_SIZE / 2.0 + TILE_SIZE,
+            10.0,
+        )),
+        DepthHud,
+    ));
+}
+
+#[allow(clippy::needless_pass_by_value)] // Bevy systems require Res<T> by value, not &Res<T>
+fn sync_depth_hud(level: Res<Level>, mut query: Query<&mut Text2d, With<DepthHud>>) {
+    if !level.is_changed() {
+        return;
+    }
+    let Ok(mut text) = query.single_mut() else {
+        return;
+    };
+    text.0 = format!("Depth: {}", level.0.depth);
 }
 
 fn spawn_restart_screen(mut commands: Commands) {
@@ -273,9 +328,9 @@ fn handle_input(
     mut level: ResMut<Level>,
     mut commands: Commands,
     player_glyph: Query<Entity, With<PlayerGlyph>>,
-    enemy_glyph: Query<Entity, With<EnemyGlyph>>,
+    enemy_glyph: Query<(&EnemyId, Entity), With<EnemyGlyph>>,
     player_hp_fg: Query<Entity, With<PlayerHpBarFg>>,
-    enemy_hp_fg: Query<Entity, With<EnemyHpBarFg>>,
+    enemy_hp_fg: Query<(&EnemyId, Entity), With<EnemyHpBarFg>>,
 ) {
     if level.0.status != Status::Playing {
         return;
@@ -317,17 +372,20 @@ fn handle_input(
             );
         }
 
-        if next.enemy_damage_taken > 0 {
-            if let Ok(entity) = enemy_glyph.single() {
+        for (idx, enemy) in next.enemies.iter().enumerate() {
+            if enemy.damage_taken <= 0 {
+                continue;
+            }
+            if let Some((_, entity)) = enemy_glyph.iter().find(|(id, _)| id.0 == idx) {
                 flash(&mut commands, entity, ENEMY_GLYPH_COLOR);
             }
-            if let Ok(entity) = enemy_hp_fg.single() {
+            if let Some((_, entity)) = enemy_hp_fg.iter().find(|(id, _)| id.0 == idx) {
                 flash(&mut commands, entity, ENEMY_HP_FG_COLOR);
             }
             spawn_floating_damage_text(
                 &mut commands,
-                tile_translation(next.enemy.x, next.enemy.y, &next),
-                next.enemy_damage_taken,
+                tile_translation(enemy.position.x, enemy.position.y, &next),
+                enemy.damage_taken,
             );
         }
 
@@ -423,20 +481,20 @@ fn sync_player_glyph(level: Res<Level>, mut query: Query<&mut Transform, With<Pl
 #[allow(clippy::needless_pass_by_value)] // Bevy systems require Res<T> by value, not &Res<T>
 fn sync_enemy_glyph(
     level: Res<Level>,
-    mut query: Query<(&mut Transform, &mut Visibility), With<EnemyGlyph>>,
+    mut query: Query<(&EnemyId, &mut Transform, &mut Visibility), With<EnemyGlyph>>,
 ) {
     if !level.is_changed() {
         return;
     }
-    let Ok((mut transform, mut visibility)) = query.single_mut() else {
-        return;
-    };
-    transform.translation = tile_translation(level.0.enemy.x, level.0.enemy.y, &level.0);
-    *visibility = if level.0.enemy_hp > 0 {
-        Visibility::Visible
-    } else {
-        Visibility::Hidden
-    };
+    for (id, mut transform, mut visibility) in &mut query {
+        match level.0.enemies.get(id.0) {
+            Some(enemy) if enemy.hp > 0 => {
+                transform.translation = tile_translation(enemy.position.x, enemy.position.y, &level.0);
+                *visibility = Visibility::Visible;
+            }
+            _ => *visibility = Visibility::Hidden,
+        }
+    }
 }
 
 /// Shrinks the foreground bar's width to `hp / max_hp`, keeping its left
@@ -478,34 +536,48 @@ fn sync_player_hp_bar(
 #[allow(clippy::type_complexity)] // Bevy query filters read clearest inline here
 fn sync_enemy_hp_bar(
     level: Res<Level>,
-    mut bg_query: Query<(&mut Transform, &mut Visibility), (With<EnemyHpBarBg>, Without<EnemyHpBarFg>)>,
+    mut bg_query: Query<
+        (&EnemyId, &mut Transform, &mut Visibility),
+        (With<EnemyHpBarBg>, Without<EnemyHpBarFg>),
+    >,
     mut fg_query: Query<
-        (&mut Sprite, &mut Transform, &mut Visibility),
+        (&EnemyId, &mut Sprite, &mut Transform, &mut Visibility),
         (With<EnemyHpBarFg>, Without<EnemyHpBarBg>),
     >,
 ) {
     if !level.is_changed() {
         return;
     }
-    let base = hp_bar_translation(level.0.enemy.x, level.0.enemy.y, &level.0);
-    let visibility = if level.0.enemy_hp > 0 {
-        Visibility::Visible
-    } else {
-        Visibility::Hidden
-    };
-    if let Ok((mut bg_transform, mut bg_visibility)) = bg_query.single_mut() {
-        bg_transform.translation = base;
-        *bg_visibility = visibility;
+    for (id, mut transform, mut visibility) in &mut bg_query {
+        let Some(enemy) = level.0.enemies.get(id.0) else {
+            *visibility = Visibility::Hidden;
+            continue;
+        };
+        transform.translation = hp_bar_translation(enemy.position.x, enemy.position.y, &level.0);
+        *visibility = if enemy.hp > 0 {
+            Visibility::Visible
+        } else {
+            Visibility::Hidden
+        };
     }
-    if let Ok((mut sprite, mut fg_transform, mut fg_visibility)) = fg_query.single_mut() {
+    for (id, mut sprite, mut transform, mut visibility) in &mut fg_query {
+        let Some(enemy) = level.0.enemies.get(id.0) else {
+            *visibility = Visibility::Hidden;
+            continue;
+        };
+        let base = hp_bar_translation(enemy.position.x, enemy.position.y, &level.0);
         update_hp_bar_fg(
             &mut sprite,
-            &mut fg_transform,
+            &mut transform,
             base + Vec3::new(0.0, 0.0, 0.1),
-            level.0.enemy_hp,
-            ENEMY_STARTING_HP,
+            enemy.hp,
+            enemy.max_hp,
         );
-        *fg_visibility = visibility;
+        *visibility = if enemy.hp > 0 {
+            Visibility::Visible
+        } else {
+            Visibility::Hidden
+        };
     }
 }
 
@@ -514,9 +586,16 @@ fn handle_restart_input(keyboard: Res<ButtonInput<KeyCode>>, mut level: ResMut<L
     if level.0.status == Status::Playing {
         return;
     }
-    if keyboard.just_pressed(KeyCode::Enter) {
-        level.0 = generate_level(rand::random());
+    if !keyboard.just_pressed(KeyCode::Enter) {
+        return;
     }
+    level.0 = match level.0.status {
+        Status::Died => generate_level(rand::random()),
+        Status::Descended => {
+            generate_next_level(rand::random(), level.0.depth + 1, level.0.player_hp)
+        }
+        Status::Playing => unreachable!("guarded above"),
+    };
 }
 
 #[allow(clippy::needless_pass_by_value)] // Bevy systems require Res<T> by value, not &Res<T>
@@ -539,7 +618,10 @@ fn sync_restart_screen(
             *visibility = Visibility::Visible;
         }
         Status::Descended => {
-            text.0 = "You reached the staircase! Press Enter to restart.".to_string();
+            text.0 = format!(
+                "You reached the staircase! Press Enter to descend to depth {}.",
+                level.0.depth + 1
+            );
             *visibility = Visibility::Visible;
         }
     }

@@ -22,6 +22,27 @@ const HIT_CHANCE: f64 = 0.7;
 const MIN_DAMAGE: i32 = 1;
 const MAX_DAMAGE: i32 = 4;
 
+/// The depth a fresh run starts at.
+pub const STARTING_DEPTH: u32 = 1;
+/// Hard cap on simultaneous enemies per level — also sizes main.rs's fixed
+/// enemy entity pool.
+pub const ENEMY_CAP: usize = 5;
+/// Enemy max HP gained per depth level beyond `STARTING_DEPTH`.
+const ENEMY_HP_PER_DEPTH: i32 = 2;
+
+/// Number of enemies to place at a given depth, capped at `ENEMY_CAP`.
+/// Reproduces today's single-enemy behavior at `STARTING_DEPTH`.
+fn enemy_count_for_depth(depth: u32) -> usize {
+    (1 + (depth.saturating_sub(1) / 2) as usize).min(ENEMY_CAP)
+}
+
+/// Max HP for enemies placed at a given depth. Reproduces
+/// `ENEMY_STARTING_HP` at `STARTING_DEPTH`.
+#[allow(clippy::cast_possible_wrap)] // depth is a small counter, far below i32::MAX
+fn enemy_max_hp_for_depth(depth: u32) -> i32 {
+    ENEMY_STARTING_HP + (depth.saturating_sub(1) as i32) * ENEMY_HP_PER_DEPTH
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Tile {
     Floor,
@@ -50,8 +71,10 @@ pub enum Direction {
 
 /// Whether the current run is still in progress, or has ended and is
 /// awaiting a restart. `step` never mutates `status` back to `Playing` —
-/// only `generate_level` produces a `Playing` state; death and reaching the
-/// staircase both end the run (see issue #12).
+/// only `generate_level`/`generate_next_level` produce a `Playing` state.
+/// Death ends the run outright (a fresh `generate_level` call is required);
+/// reaching the staircase (`Descended`) advances to the next depth via
+/// `generate_next_level`, carrying the player's HP forward.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Status {
     Playing,
@@ -70,6 +93,19 @@ impl Direction {
     }
 }
 
+/// A single enemy on the current level. Reaching zero `hp` means it is
+/// defeated but not yet removed from `GameState.enemies` (it stops acting
+/// and blocking movement — see `step`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Enemy {
+    pub position: Position,
+    pub hp: i32,
+    pub max_hp: i32,
+    /// Damage dealt to this enemy by the turn that produced this state, or 0
+    /// when nothing landed. See `GameState::player_damage_taken`.
+    pub damage_taken: i32,
+}
+
 #[derive(Debug, Clone)]
 pub struct GameState {
     pub width: i32,
@@ -77,18 +113,17 @@ pub struct GameState {
     pub tiles: Vec<Tile>,
     pub player: Position,
     pub player_hp: i32,
-    pub enemy: Position,
-    // Reaching zero means the enemy is defeated.
-    pub enemy_hp: i32,
+    pub enemies: Vec<Enemy>,
     /// Damage dealt to the player by the turn that produced this state, or 0
     /// when nothing landed. Rendering-only signal: the Bevy layer reads it to
     /// trigger hit feedback, and it is reset at the start of every turn.
     pub player_damage_taken: i32,
-    /// Damage dealt to the enemy by the turn that produced this state, or 0
-    /// when nothing landed. See `player_damage_taken`.
-    pub enemy_damage_taken: i32,
     pub staircase: Position,
     pub status: Status,
+    /// 1-indexed dungeon depth. Increments each time the player descends via
+    /// the staircase (`generate_next_level`), resets to `STARTING_DEPTH` on
+    /// death/new run (`generate_level`).
+    pub depth: u32,
 }
 
 impl GameState {
@@ -175,6 +210,18 @@ fn carve_corridor(
 /// connected component containing the entrance (first room's center) and the
 /// staircase (last room's center) — see `generated_level_connects_entrance_to_staircase_across_seeds`.
 pub fn generate_level(seed: u64) -> GameState {
+    generate_dungeon(seed, STARTING_DEPTH, PLAYER_STARTING_HP)
+}
+
+/// Builds the next dungeon level after the player descends: a fresh layout
+/// for `seed`, `depth` scaling enemy count/HP, and `player_hp` carried
+/// forward unchanged rather than reset — descending must not heal or harm
+/// the player relative to how they left the previous level.
+pub fn generate_next_level(seed: u64, depth: u32, player_hp: i32) -> GameState {
+    generate_dungeon(seed, depth, player_hp)
+}
+
+fn generate_dungeon(seed: u64, depth: u32, player_hp: i32) -> GameState {
     let width = GRID_WIDTH;
     let height = GRID_HEIGHT;
     let mut rng = StdRng::seed_from_u64(seed);
@@ -217,44 +264,64 @@ pub fn generate_level(seed: u64) -> GameState {
     tiles[staircase_idx] = Tile::Staircase;
 
     // Room placement doesn't check for overlap, so two rooms' centers can
-    // coincide by chance — find the first room center distinct from both
-    // the entrance and the staircase, falling back to a grid scan for the
-    // pathological case where every room center collides with one of them.
-    let enemy = rooms
-        .iter()
-        .map(|room| room.center())
-        .find(|&center| center != entrance && center != staircase)
-        .unwrap_or_else(|| find_floor_tile_other_than(&tiles, width, height, entrance, staircase));
+    // coincide by chance — collect room centers distinct from the entrance,
+    // the staircase, and each other, falling back to a grid scan for the
+    // pathological case where too few room centers are usable.
+    let enemy_count = enemy_count_for_depth(depth);
+    let enemy_max_hp = enemy_max_hp_for_depth(depth);
+    let mut enemy_positions: Vec<Position> = Vec::with_capacity(enemy_count);
+    for room in &rooms {
+        if enemy_positions.len() >= enemy_count {
+            break;
+        }
+        let center = room.center();
+        if center != entrance && center != staircase && !enemy_positions.contains(&center) {
+            enemy_positions.push(center);
+        }
+    }
+    while enemy_positions.len() < enemy_count {
+        let excluded: Vec<Position> = std::iter::once(entrance)
+            .chain(std::iter::once(staircase))
+            .chain(enemy_positions.iter().copied())
+            .collect();
+        enemy_positions.push(find_floor_tile_other_than(&tiles, width, height, &excluded));
+    }
+    let enemies = enemy_positions
+        .into_iter()
+        .map(|position| Enemy {
+            position,
+            hp: enemy_max_hp,
+            max_hp: enemy_max_hp,
+            damage_taken: 0,
+        })
+        .collect();
 
     GameState {
         width,
         height,
         tiles,
         player: entrance,
-        player_hp: PLAYER_STARTING_HP,
-        enemy,
-        enemy_hp: ENEMY_STARTING_HP,
+        player_hp,
+        enemies,
         player_damage_taken: 0,
-        enemy_damage_taken: 0,
         staircase,
         status: Status::Playing,
+        depth,
     }
 }
 
-/// Scans the grid for any floor tile other than `a` and `b`. Used as a
-/// fallback for enemy placement when every room center collides with the
-/// entrance or staircase.
+/// Scans the grid for any floor tile not in `excluded`. Used as a fallback
+/// for enemy placement when too few room centers are usable.
 fn find_floor_tile_other_than(
     tiles: &[Tile],
     width: i32,
     height: i32,
-    a: Position,
-    b: Position,
+    excluded: &[Position],
 ) -> Position {
     for y in 0..height {
         for x in 0..width {
             let pos = Position { x, y };
-            if pos == a || pos == b {
+            if excluded.contains(&pos) {
                 continue;
             }
             #[allow(clippy::cast_sign_loss)]
@@ -265,7 +332,7 @@ fn find_floor_tile_other_than(
             }
         }
     }
-    panic!("generate_level: no floor tile available for enemy placement");
+    panic!("generate_dungeon: no floor tile available for enemy placement");
 }
 
 /// Rolls a hit-chance check, then a damage-range roll on hit, applying
@@ -318,13 +385,18 @@ pub fn step(state: &GameState, action: PlayerAction, rng: &mut impl Rng) -> Game
     if state.status != Status::Playing {
         let mut unchanged = state.clone();
         unchanged.player_damage_taken = 0;
-        unchanged.enemy_damage_taken = 0;
+        for enemy in &mut unchanged.enemies {
+            enemy.damage_taken = 0;
+        }
         return unchanged;
     }
 
     let mut next = state.clone();
     next.player_damage_taken = 0;
-    next.enemy_damage_taken = 0;
+    for enemy in &mut next.enemies {
+        enemy.damage_taken = 0;
+    }
+
     let PlayerAction::Move(direction) = action;
     let (dx, dy) = direction.delta();
     let candidate = Position {
@@ -332,18 +404,38 @@ pub fn step(state: &GameState, action: PlayerAction, rng: &mut impl Rng) -> Game
         y: state.player.y + dy,
     };
 
-    if next.enemy_hp > 0 && candidate == next.enemy {
-        next.enemy_damage_taken = resolve_attack(&mut next.enemy_hp, rng);
+    // Positions are kept distinct by placement/movement rules, so at most
+    // one living enemy can occupy `candidate`.
+    if let Some(enemy) = next
+        .enemies
+        .iter_mut()
+        .find(|enemy| enemy.hp > 0 && enemy.position == candidate)
+    {
+        enemy.damage_taken = resolve_attack(&mut enemy.hp, rng);
     } else if state.is_walkable(candidate) {
         next.player = candidate;
     }
 
-    if next.enemy_hp > 0 {
-        let enemy_move = step_toward(next.enemy, next.player);
+    // Each living enemy either bump-attacks the player or takes one step
+    // toward them, in vector order. An enemy won't step onto a tile another
+    // living enemy already occupies this turn (checked against the
+    // in-progress `next.enemies`, not the pre-turn snapshot).
+    for i in 0..next.enemies.len() {
+        if next.enemies[i].hp <= 0 {
+            continue;
+        }
+        let from = next.enemies[i].position;
+        let enemy_move = step_toward(from, next.player);
         if enemy_move == next.player {
-            next.player_damage_taken = resolve_attack(&mut next.player_hp, rng);
-        } else if next.is_walkable(enemy_move) {
-            next.enemy = enemy_move;
+            let damage = resolve_attack(&mut next.player_hp, rng);
+            next.player_damage_taken += damage;
+        } else if next.is_walkable(enemy_move)
+            && !next
+                .enemies
+                .iter()
+                .any(|enemy| enemy.hp > 0 && enemy.position == enemy_move)
+        {
+            next.enemies[i].position = enemy_move;
         }
     }
 
@@ -483,12 +575,16 @@ mod tests {
             tiles: vec![Tile::Floor; 5],
             player: Position { x: 1, y: 0 },
             player_hp: PLAYER_STARTING_HP,
-            enemy: Position { x: 3, y: 0 },
-            enemy_hp: ENEMY_STARTING_HP,
+            enemies: vec![Enemy {
+                position: Position { x: 3, y: 0 },
+                hp: ENEMY_STARTING_HP,
+                max_hp: ENEMY_STARTING_HP,
+                damage_taken: 0,
+            }],
             player_damage_taken: 0,
-            enemy_damage_taken: 0,
             staircase: Position { x: 4, y: 0 },
             status: Status::Playing,
+            depth: 1,
         }
     }
 
@@ -527,12 +623,16 @@ mod tests {
             ],
             player: Position { x: 1, y: 1 },
             player_hp: PLAYER_STARTING_HP,
-            enemy: Position { x: 1, y: 1 },
-            enemy_hp: 0,
+            enemies: vec![Enemy {
+                position: Position { x: 1, y: 1 },
+                hp: 0,
+                max_hp: ENEMY_STARTING_HP,
+                damage_taken: 0,
+            }],
             player_damage_taken: 0,
-            enemy_damage_taken: 0,
             staircase: Position { x: 1, y: 1 },
             status: Status::Playing,
+            depth: 1,
         };
         let before = state.player;
         let mut rng = StdRng::seed_from_u64(0);
@@ -549,12 +649,16 @@ mod tests {
             tiles: vec![Tile::Floor],
             player: Position { x: 0, y: 0 },
             player_hp: PLAYER_STARTING_HP,
-            enemy: Position { x: 0, y: 0 },
-            enemy_hp: 0,
+            enemies: vec![Enemy {
+                position: Position { x: 0, y: 0 },
+                hp: 0,
+                max_hp: ENEMY_STARTING_HP,
+                damage_taken: 0,
+            }],
             player_damage_taken: 0,
-            enemy_damage_taken: 0,
             staircase: Position { x: 0, y: 0 },
             status: Status::Playing,
+            depth: 1,
         };
         for direction in [
             Direction::Up,
@@ -576,16 +680,19 @@ mod tests {
         let seeds = (0..2000u64).chain([1_986_938, 1_988_033]);
         for seed in seeds {
             let state = generate_level(seed);
-            assert_eq!(state.tile_at(state.enemy), Some(Tile::Floor));
-            assert!(state.enemy_hp > 0);
-            assert_ne!(
-                state.enemy, state.player,
-                "seed {seed} placed the enemy on the player"
-            );
-            assert_ne!(
-                state.enemy, state.staircase,
-                "seed {seed} placed the enemy on the staircase"
-            );
+            assert!(!state.enemies.is_empty());
+            for enemy in &state.enemies {
+                assert_eq!(state.tile_at(enemy.position), Some(Tile::Floor));
+                assert!(enemy.hp > 0);
+                assert_ne!(
+                    enemy.position, state.player,
+                    "seed {seed} placed an enemy on the player"
+                );
+                assert_ne!(
+                    enemy.position, state.staircase,
+                    "seed {seed} placed an enemy on the staircase"
+                );
+            }
         }
     }
 
@@ -596,31 +703,31 @@ mod tests {
         // Move the player away from the enemy so this turn's enemy phase is
         // a plain chase step, not a bump-attack.
         let next = step(&state, PlayerAction::Move(Direction::Left), &mut rng);
-        assert_eq!(next.enemy, Position { x: 2, y: 0 });
+        assert_eq!(next.enemies[0].position, Position { x: 2, y: 0 });
     }
 
     #[test]
     fn moving_into_the_enemy_triggers_combat_instead_of_movement() {
         let mut state = corridor_state();
-        state.enemy = Position { x: 2, y: 0 }; // adjacent to the player
+        state.enemies[0].position = Position { x: 2, y: 0 }; // adjacent to the player
         let mut rng = StdRng::seed_from_u64(1);
         let next = step(&state, PlayerAction::Move(Direction::Right), &mut rng);
         // The player never occupies the enemy's tile: either the enemy took
         // damage (hit) or it didn't (miss), but the player stayed put.
         assert_eq!(next.player, state.player);
-        assert!(next.enemy_hp <= state.enemy_hp);
+        assert!(next.enemies[0].hp <= state.enemies[0].hp);
     }
 
     #[test]
     fn dead_enemy_does_not_act_or_block_movement() {
         let mut state = corridor_state();
-        state.enemy = Position { x: 2, y: 0 }; // adjacent to the player
-        state.enemy_hp = 0;
+        state.enemies[0].position = Position { x: 2, y: 0 }; // adjacent to the player
+        state.enemies[0].hp = 0;
         let mut rng = StdRng::seed_from_u64(0);
         let next = step(&state, PlayerAction::Move(Direction::Right), &mut rng);
         assert_eq!(next.player, Position { x: 2, y: 0 });
-        assert_eq!(next.enemy, state.enemy);
-        assert_eq!(next.enemy_hp, 0);
+        assert_eq!(next.enemies[0].position, state.enemies[0].position);
+        assert_eq!(next.enemies[0].hp, 0);
     }
 
     #[test]
@@ -634,7 +741,7 @@ mod tests {
         let next = step(&state, PlayerAction::Move(Direction::Right), &mut rng);
         assert_eq!(next.player, Position { x: 2, y: 0 });
         assert_eq!(
-            next.enemy, state.enemy,
+            next.enemies[0].position, state.enemies[0].position,
             "enemy must not move onto the player"
         );
         assert!(next.player_hp <= state.player_hp);
@@ -682,15 +789,15 @@ mod tests {
         // neither depending on the rolls. Across seeds, every reported
         // damage figure must equal the HP that side actually lost.
         let mut state = corridor_state();
-        state.enemy = Position { x: 2, y: 0 };
+        state.enemies[0].position = Position { x: 2, y: 0 };
 
         let (mut player_hits, mut enemy_hits) = (0, 0);
         for seed in 0..1000u64 {
             let mut rng = StdRng::seed_from_u64(seed);
             let next = step(&state, PlayerAction::Move(Direction::Right), &mut rng);
             assert_eq!(
-                next.enemy_damage_taken,
-                state.enemy_hp - next.enemy_hp,
+                next.enemies[0].damage_taken,
+                state.enemies[0].hp - next.enemies[0].hp,
                 "seed {seed} misreported enemy damage"
             );
             assert_eq!(
@@ -701,7 +808,7 @@ mod tests {
             if next.player_damage_taken > 0 {
                 player_hits += 1;
             }
-            if next.enemy_damage_taken > 0 {
+            if next.enemies[0].damage_taken > 0 {
                 enemy_hits += 1;
             }
         }
@@ -714,11 +821,11 @@ mod tests {
         let mut state = corridor_state();
         state.status = Status::Died;
         state.player_damage_taken = 3;
-        state.enemy_damage_taken = 2;
+        state.enemies[0].damage_taken = 2;
         let mut rng = StdRng::seed_from_u64(0);
         let next = step(&state, PlayerAction::Move(Direction::Right), &mut rng);
         assert_eq!(next.player_damage_taken, 0);
-        assert_eq!(next.enemy_damage_taken, 0);
+        assert_eq!(next.enemies[0].damage_taken, 0);
     }
 
     #[test]
@@ -753,12 +860,16 @@ mod tests {
             tiles: vec![Tile::Floor; 4],
             player: Position { x: 1, y: 0 },
             player_hp: 1,
-            enemy: Position { x: 3, y: 0 },
-            enemy_hp: ENEMY_STARTING_HP,
+            enemies: vec![Enemy {
+                position: Position { x: 3, y: 0 },
+                hp: ENEMY_STARTING_HP,
+                max_hp: ENEMY_STARTING_HP,
+                damage_taken: 0,
+            }],
             player_damage_taken: 0,
-            enemy_damage_taken: 0,
             staircase: Position { x: 0, y: 0 },
             status: Status::Playing,
+            depth: 1,
         };
         let seed = (0..1000u64)
             .find(|&seed| {
@@ -784,12 +895,16 @@ mod tests {
             tiles: vec![Tile::Floor, Tile::Floor, Tile::Staircase],
             player: Position { x: 1, y: 0 },
             player_hp: PLAYER_STARTING_HP,
-            enemy: Position { x: 0, y: 0 },
-            enemy_hp: 0,
+            enemies: vec![Enemy {
+                position: Position { x: 0, y: 0 },
+                hp: 0,
+                max_hp: ENEMY_STARTING_HP,
+                damage_taken: 0,
+            }],
             player_damage_taken: 0,
-            enemy_damage_taken: 0,
             staircase: Position { x: 2, y: 0 },
             status: Status::Playing,
+            depth: 1,
         };
         let mut rng = StdRng::seed_from_u64(0);
         let next = step(&state, PlayerAction::Move(Direction::Right), &mut rng);
@@ -810,12 +925,16 @@ mod tests {
             tiles: vec![Tile::Floor, Tile::Floor, Tile::Staircase, Tile::Floor],
             player: Position { x: 1, y: 0 },
             player_hp: 1,
-            enemy: Position { x: 3, y: 0 },
-            enemy_hp: ENEMY_STARTING_HP,
+            enemies: vec![Enemy {
+                position: Position { x: 3, y: 0 },
+                hp: ENEMY_STARTING_HP,
+                max_hp: ENEMY_STARTING_HP,
+                damage_taken: 0,
+            }],
             player_damage_taken: 0,
-            enemy_damage_taken: 0,
             staircase: Position { x: 2, y: 0 },
             status: Status::Playing,
+            depth: 1,
         };
         let seed = (0..1000u64)
             .find(|&seed| {
@@ -847,17 +966,163 @@ mod tests {
             tiles: vec![Tile::Floor; 3],
             player: Position { x: 1, y: 0 },
             player_hp: 0,
-            enemy: Position { x: 2, y: 0 },
-            enemy_hp: ENEMY_STARTING_HP,
+            enemies: vec![Enemy {
+                position: Position { x: 2, y: 0 },
+                hp: ENEMY_STARTING_HP,
+                max_hp: ENEMY_STARTING_HP,
+                damage_taken: 0,
+            }],
             player_damage_taken: 0,
-            enemy_damage_taken: 0,
             staircase: Position { x: 0, y: 0 },
             status: Status::Died,
+            depth: 1,
         };
         let mut rng = StdRng::seed_from_u64(0);
         let next = step(&state, PlayerAction::Move(Direction::Left), &mut rng);
         assert_eq!(next.player, state.player);
-        assert_eq!(next.enemy, state.enemy);
+        assert_eq!(next.enemies[0].position, state.enemies[0].position);
         assert_eq!(next.status, Status::Died);
+    }
+
+    #[test]
+    fn generate_level_starts_at_depth_one() {
+        assert_eq!(generate_level(0).depth, STARTING_DEPTH);
+    }
+
+    #[test]
+    fn generate_level_places_exactly_one_enemy_at_depth_one() {
+        let state = generate_level(0);
+        assert_eq!(state.enemies.len(), 1);
+        assert_eq!(state.enemies[0].max_hp, ENEMY_STARTING_HP);
+    }
+
+    #[test]
+    fn generate_next_level_increments_depth() {
+        let base = generate_level(0);
+        let next = generate_next_level(1, base.depth + 1, base.player_hp);
+        assert_eq!(next.depth, base.depth + 1);
+    }
+
+    #[test]
+    fn generate_next_level_carries_forward_player_hp() {
+        let next = generate_next_level(1, 2, 7);
+        assert_eq!(next.player_hp, 7);
+    }
+
+    #[test]
+    fn enemy_count_scales_with_depth_and_is_capped() {
+        let mut previous = enemy_count_for_depth(1);
+        assert_eq!(previous, 1);
+        for depth in 2..=20u32 {
+            let count = enemy_count_for_depth(depth);
+            assert!(count >= previous, "enemy count should never decrease with depth");
+            assert!(count <= ENEMY_CAP, "enemy count must respect ENEMY_CAP");
+            previous = count;
+        }
+        assert_eq!(enemy_count_for_depth(20), ENEMY_CAP);
+    }
+
+    #[test]
+    fn enemy_hp_scales_with_depth() {
+        for depth in [1u32, 2, 3, 5, 10] {
+            let expected = enemy_max_hp_for_depth(depth);
+            for seed in 0..20u64 {
+                let state = generate_next_level(seed, depth, PLAYER_STARTING_HP);
+                for enemy in &state.enemies {
+                    assert_eq!(enemy.max_hp, expected);
+                    assert_eq!(enemy.hp, expected);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn step_sums_damage_from_multiple_attacking_enemies_in_one_turn() {
+        // Player boxed in by two enemies already adjacent on both sides —
+        // both bump-attack on their turn, so player_damage_taken must equal
+        // the actual combined HP loss, not just one attacker's contribution.
+        let state = GameState {
+            width: 3,
+            height: 1,
+            tiles: vec![Tile::Floor; 3],
+            player: Position { x: 1, y: 0 },
+            player_hp: PLAYER_STARTING_HP,
+            enemies: vec![
+                Enemy {
+                    position: Position { x: 0, y: 0 },
+                    hp: ENEMY_STARTING_HP,
+                    max_hp: ENEMY_STARTING_HP,
+                    damage_taken: 0,
+                },
+                Enemy {
+                    position: Position { x: 2, y: 0 },
+                    hp: ENEMY_STARTING_HP,
+                    max_hp: ENEMY_STARTING_HP,
+                    damage_taken: 0,
+                },
+            ],
+            player_damage_taken: 0,
+            staircase: Position { x: 1, y: 0 },
+            status: Status::Playing,
+            depth: 1,
+        };
+        let mut both_hit_in_one_turn = false;
+        for seed in 0..2000u64 {
+            let mut rng = StdRng::seed_from_u64(seed);
+            let next = step(&state, PlayerAction::Move(Direction::Up), &mut rng);
+            assert_eq!(
+                next.player_damage_taken,
+                state.player_hp - next.player_hp,
+                "seed {seed} misreported combined player damage"
+            );
+            if next.player_damage_taken > MAX_DAMAGE {
+                both_hit_in_one_turn = true;
+            }
+        }
+        assert!(
+            both_hit_in_one_turn,
+            "expected at least one seed where both enemies landed a hit in the same turn"
+        );
+    }
+
+    #[test]
+    fn step_enemies_do_not_stack_on_the_same_tile() {
+        // Two enemies adjacent to each other, both chasing the far-away
+        // player: the trailing enemy (index 0) would naively step onto the
+        // leading enemy's (index 1) tile before it has had a chance to move
+        // away this turn.
+        let state = GameState {
+            width: 5,
+            height: 1,
+            tiles: vec![Tile::Floor; 5],
+            player: Position { x: 4, y: 0 },
+            player_hp: PLAYER_STARTING_HP,
+            enemies: vec![
+                Enemy {
+                    position: Position { x: 0, y: 0 },
+                    hp: ENEMY_STARTING_HP,
+                    max_hp: ENEMY_STARTING_HP,
+                    damage_taken: 0,
+                },
+                Enemy {
+                    position: Position { x: 1, y: 0 },
+                    hp: ENEMY_STARTING_HP,
+                    max_hp: ENEMY_STARTING_HP,
+                    damage_taken: 0,
+                },
+            ],
+            player_damage_taken: 0,
+            staircase: Position { x: 4, y: 0 },
+            status: Status::Playing,
+            depth: 1,
+        };
+        // Player can't move (blocked by the wall boundary above), isolating
+        // the enemy chase phase from any player-movement side effect.
+        let mut rng = StdRng::seed_from_u64(0);
+        let next = step(&state, PlayerAction::Move(Direction::Up), &mut rng);
+        assert_ne!(
+            next.enemies[0].position, next.enemies[1].position,
+            "enemies must not occupy the same tile after chasing"
+        );
     }
 }
