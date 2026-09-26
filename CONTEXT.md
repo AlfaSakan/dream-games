@@ -26,3 +26,19 @@ _Avoid_: shared crate (ambiguous with Protocol Crate)
 **Classic Roguelike** (as opposed to a roguelite):
 A Standalone Game with a strictly turn-based core loop (movement and combat both advance one discrete step at a time, not real-time), permadeath, and procedurally-generated dungeon levels on a grid. Distinguished from a roguelite (real-time action, run-based structure, meta-progression that persists across deaths) — this project is the former, never the latter.
 _Avoid_: roguelike (ambiguous — always qualify as "classic" when the distinction from roguelite matters)
+
+**Reward Card**:
+One of three randomly offered, mutually exclusive choices presented to the player on reaching the staircase, before descending to the next depth. Its effect is run-scoped: it resets on death along with the rest of the run, consistent with Classic Roguelike permadeath (never carries across deaths — that would make this a roguelite).
+_Avoid_: card (alone, ambiguous outside this context), perk, loot
+
+**Rarity Tier**:
+One of Common, Rare, Super Rare, or Legendary, rolled independently for each Reward Card slot when the offer is generated. Scales that card's effect magnitude (a Legendary roll of the same card is stronger than a Common roll). Its odds also shift toward higher tiers as dungeon depth increases, so both "how strong" and "how often" grow with depth.
+_Avoid_: tier or level alone (ambiguous with dungeon depth), rank
+
+**Stat-Modifier Card**:
+A Reward Card that permanently raises one of the player's existing combat stats (max HP, damage range, or hit chance) for the rest of the run. Repeated picks of the same stat stack.
+_Avoid_: buff card, upgrade
+
+**Skill Card**:
+A Reward Card that grants a new Active Skill (must be manually invoked; has a cooldown) or Passive Skill (triggers automatically on a condition, e.g. taking or dealing damage). Unique per run — once owned, a Skill Card is excluded from future offers rather than stacking.
+_Avoid_: ability card, perk card
