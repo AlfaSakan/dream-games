@@ -54,3 +54,44 @@ dev game:
     else
         cargo run -p {{game}}
     fi
+
+# Scaffold a new Standalone Game Crate from crates/_template-standalone-game,
+# normalizing <name> to a kebab-case crate name and registering it as a
+# workspace member. Never touches an existing crates/<name>.
+new-game name:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    slug=$(echo "{{name}}" | tr '[:upper:]' '[:lower:]' | sed -E 's/[^a-z0-9]+/-/g; s/^-+//; s/-+$//')
+    if [[ ! "$slug" =~ ^[a-z][a-z0-9-]*$ ]]; then
+        echo "just: '{{name}}' does not normalize to a valid crate name (got '$slug')" >&2
+        exit 1
+    fi
+    dest="crates/$slug"
+    if [ -e "$dest" ]; then
+        echo "just: $dest already exists" >&2
+        exit 1
+    fi
+
+    tmp=$(mktemp -d)
+    trap 'rm -rf "$tmp"' EXIT
+    cp -r crates/_template-standalone-game/. "$tmp/"
+
+    title=$(echo "$slug" | awk -F- '{ for (i = 1; i <= NF; i++) $i = toupper(substr($i, 1, 1)) substr($i, 2) } 1' OFS=' ')
+
+    sed -i.bak "s/^name = \"template-standalone-game\"/name = \"$slug\"/" "$tmp/Cargo.toml"
+    sed -i.bak "s/Standalone Game Template/$title/" "$tmp/index.html"
+    sed -i.bak "s/Standalone Game Template/$title/" "$tmp/src/main.rs"
+    rm -f "$tmp/Cargo.toml.bak" "$tmp/index.html.bak" "$tmp/src/main.rs.bak"
+
+    mv "$tmp" "$dest"
+
+    awk -v ins="    \"crates/$slug\"," '
+        /"crates\/_template-standalone-game",/ { print ins }
+        { print }
+    ' Cargo.toml > Cargo.toml.new
+    mv Cargo.toml.new Cargo.toml
+
+    sed -i.bak "s#^default-members = \[\(.*\)\]#default-members = [\1, \"crates/$slug\"]#" Cargo.toml
+    rm -f Cargo.toml.bak
+
+    echo "Created $dest (registered as workspace member \"crates/$slug\")"
