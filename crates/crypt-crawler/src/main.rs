@@ -26,9 +26,20 @@ const DAMAGE_TEXT_DURATION: f32 = 0.75;
 const DAMAGE_TEXT_FONT_SIZE: f32 = TILE_SIZE * 0.75;
 /// How far, in world units per second, a floating damage number drifts up.
 const RISE_SPEED: f32 = 24.0;
+/// Fixed pool size for floating damage numbers: every enemy plus the player
+/// can land/take a hit in the same turn, so this is the most that can be
+/// shown at once.
+const FLOATING_TEXT_CAP: usize = ENEMY_CAP + 1;
 
+/// `layout_generation` only changes when a brand-new dungeon layout is
+/// generated (startup / restart), not on every turn's `step()` call — it
+/// lets `sync_tile_glyphs` skip re-stringifying the whole tile grid on turns
+/// where the layout hasn't changed.
 #[derive(Resource)]
-struct Level(GameState);
+struct Level {
+    state: GameState,
+    layout_generation: u32,
+}
 
 #[derive(Component)]
 struct PlayerGlyph;
@@ -92,17 +103,43 @@ struct TileGlyph {
 fn main() {
     App::new()
         .insert_resource(ClearColor(Color::srgb(0.1, 0.1, 0.15)))
-        .insert_resource(Level(generate_level(rand::random())))
+        .insert_resource(Level {
+            state: generate_level(rand::random()),
+            layout_generation: 0,
+        })
+        // `desktop_app()` sets `focused_mode: Reactive`, which stalls the
+        // Update schedule (and every Timer-driven animation in it) between
+        // input events even while the window is focused and being played —
+        // so we only drop to a reactive, power-saving mode when unfocused.
+        .insert_resource(bevy::winit::WinitSettings {
+            focused_mode: bevy::winit::UpdateMode::Continuous,
+            unfocused_mode: bevy::winit::UpdateMode::reactive_low_power(
+                std::time::Duration::from_millis(100),
+            ),
+        })
         .add_plugins(DefaultPlugins.set(WindowPlugin {
             primary_window: Some(Window {
                 title: "Crypt Crawler".into(),
+                // bevy_framepace is the single frame-pacing authority below;
+                // leaving VSync on here would fight it and cause stutter.
+                present_mode: bevy::window::PresentMode::AutoNoVsync,
                 ..default()
             }),
             ..default()
         }))
+        .add_plugins(bevy_framepace::FramepacePlugin)
+        .insert_resource(bevy_framepace::FramepaceSettings {
+            limiter: bevy_framepace::Limiter::from_framerate(60.0),
+        })
         .add_systems(
             Startup,
-            (spawn_camera, spawn_level, spawn_restart_screen, spawn_hud),
+            (
+                spawn_camera,
+                spawn_level,
+                spawn_restart_screen,
+                spawn_hud,
+                spawn_floating_text_pool,
+            ),
         )
         .add_systems(
             Update,
@@ -151,7 +188,7 @@ fn tile_glyph_and_color(tile: Tile) -> (&'static str, Color) {
 
 #[allow(clippy::needless_pass_by_value)] // Bevy systems require Res<T> by value, not &Res<T>
 fn spawn_level(mut commands: Commands, level: Res<Level>) {
-    let state = &level.0;
+    let state = &level.state;
     for y in 0..state.height {
         for x in 0..state.width {
             #[allow(clippy::cast_sign_loss)] // loop bounds are non-negative by construction
@@ -279,7 +316,7 @@ fn sync_depth_hud(level: Res<Level>, mut query: Query<&mut Text2d, With<DepthHud
     let Ok(mut text) = query.single_mut() else {
         return;
     };
-    text.0 = format!("Depth: {}", level.0.depth);
+    text.0 = format!("Depth: {}", level.state.depth);
 }
 
 fn spawn_restart_screen(mut commands: Commands) {
@@ -296,22 +333,57 @@ fn spawn_restart_screen(mut commands: Commands) {
     ));
 }
 
-/// Spawns a "-{amount}" number just above `origin`, on its own entity so it
-/// outlives the character that took the hit.
-fn spawn_floating_damage_text(commands: &mut Commands, origin: Vec3, amount: i32) {
-    commands.spawn((
-        Text2d::new(format!("-{amount}")),
-        TextFont {
-            font_size: DAMAGE_TEXT_FONT_SIZE,
-            ..default()
-        },
-        TextColor(DAMAGE_TEXT_COLOR),
+/// Pre-spawns the fixed `FLOATING_TEXT_CAP` pool of floating-damage-number
+/// entities, all hidden, so `spawn_floating_damage_text` never needs to
+/// spawn a new entity per hit — see that function's doc comment.
+fn spawn_floating_text_pool(mut commands: Commands) {
+    for _ in 0..FLOATING_TEXT_CAP {
+        commands.spawn((
+            Text2d::new(""),
+            TextFont {
+                font_size: DAMAGE_TEXT_FONT_SIZE,
+                ..default()
+            },
+            TextColor(DAMAGE_TEXT_COLOR),
+            Transform::default(),
+            Visibility::Hidden,
+            FloatingDamageText {
+                timer: Timer::from_seconds(DAMAGE_TEXT_DURATION, TimerMode::Once),
+            },
+        ));
+    }
+}
+
+/// Claims a hidden slot from the pre-spawned `FLOATING_TEXT_CAP` pool of
+/// `FloatingDamageText` entities and shows a "-{amount}" number just above
+/// `origin`, instead of spawning a brand-new entity per hit. If every slot is
+/// already in use (more simultaneous hits than `FLOATING_TEXT_CAP` in one
+/// turn — cannot happen today since the pool is sized for exactly that many),
+/// this hit's number is silently skipped rather than growing the pool.
+#[allow(clippy::type_complexity)] // Bevy query filters read clearest inline here
+fn spawn_floating_damage_text(
+    query: &mut Query<(
+        &mut Text2d,
+        &mut TextColor,
+        &mut Transform,
+        &mut FloatingDamageText,
+        &mut Visibility,
+    )>,
+    origin: Vec3,
+    amount: i32,
+) {
+    for (mut text, mut color, mut transform, mut floating, mut visibility) in query.iter_mut() {
+        if *visibility != Visibility::Hidden {
+            continue;
+        }
+        text.0 = format!("-{amount}");
+        color.0 = DAMAGE_TEXT_COLOR;
         // z = 2.0 keeps the number in front of both the glyphs and HP bars.
-        Transform::from_translation(origin + Vec3::new(0.0, HP_BAR_Y_OFFSET, 2.0)),
-        FloatingDamageText {
-            timer: Timer::from_seconds(DAMAGE_TEXT_DURATION, TimerMode::Once),
-        },
-    ));
+        transform.translation = origin + Vec3::new(0.0, HP_BAR_Y_OFFSET, 2.0);
+        floating.timer = Timer::from_seconds(DAMAGE_TEXT_DURATION, TimerMode::Once);
+        *visibility = Visibility::Visible;
+        return;
+    }
 }
 
 fn flash(commands: &mut Commands, entity: Entity, base_color: Color) {
@@ -323,6 +395,7 @@ fn flash(commands: &mut Commands, entity: Entity, base_color: Color) {
 
 #[allow(clippy::needless_pass_by_value)] // Bevy systems require Res<T> by value, not &Res<T>
 #[allow(clippy::type_complexity)] // Bevy query filters read clearest inline here
+#[allow(clippy::too_many_arguments)] // each param is a distinct Bevy query/resource Bevy injects
 fn handle_input(
     keyboard: Res<ButtonInput<KeyCode>>,
     mut level: ResMut<Level>,
@@ -331,8 +404,15 @@ fn handle_input(
     enemy_glyph: Query<(&EnemyId, Entity), With<EnemyGlyph>>,
     player_hp_fg: Query<Entity, With<PlayerHpBarFg>>,
     enemy_hp_fg: Query<(&EnemyId, Entity), With<EnemyHpBarFg>>,
+    mut floating_text: Query<(
+        &mut Text2d,
+        &mut TextColor,
+        &mut Transform,
+        &mut FloatingDamageText,
+        &mut Visibility,
+    )>,
 ) {
-    if level.0.status != Status::Playing {
+    if level.state.status != Status::Playing {
         return;
     }
 
@@ -350,7 +430,7 @@ fn handle_input(
 
     if let Some(direction) = direction {
         let next = step(
-            &level.0,
+            &level.state,
             PlayerAction::Move(direction),
             &mut rand::thread_rng(),
         );
@@ -366,7 +446,7 @@ fn handle_input(
                 flash(&mut commands, entity, PLAYER_HP_FG_COLOR);
             }
             spawn_floating_damage_text(
-                &mut commands,
+                &mut floating_text,
                 tile_translation(next.player.x, next.player.y, &next),
                 next.player_damage_taken,
             );
@@ -383,13 +463,13 @@ fn handle_input(
                 flash(&mut commands, entity, ENEMY_HP_FG_COLOR);
             }
             spawn_floating_damage_text(
-                &mut commands,
+                &mut floating_text,
                 tile_translation(enemy.position.x, enemy.position.y, &next),
                 enemy.damage_taken,
             );
         }
 
-        level.0 = next;
+        level.state = next;
     }
 }
 
@@ -433,18 +513,17 @@ fn tick_damage_flash(
 #[allow(clippy::needless_pass_by_value)] // Bevy systems require Res<T> by value, not &Res<T>
 fn animate_floating_damage_text(
     time: Res<Time>,
-    mut commands: Commands,
-    mut query: Query<(
-        Entity,
-        &mut FloatingDamageText,
-        &mut Transform,
-        &mut TextColor,
-    )>,
+    mut query: Query<(&mut FloatingDamageText, &mut Transform, &mut TextColor, &mut Visibility)>,
 ) {
-    for (entity, mut floating, mut transform, mut color) in &mut query {
+    for (mut floating, mut transform, mut color, mut visibility) in &mut query {
+        // Hidden slots are free pool entries, not currently animating —
+        // skip them rather than ticking a timer nobody is watching.
+        if *visibility == Visibility::Hidden {
+            continue;
+        }
         floating.timer.tick(time.delta());
         if floating.timer.finished() {
-            commands.entity(entity).despawn();
+            *visibility = Visibility::Hidden;
             continue;
         }
         transform.translation.y += RISE_SPEED * time.delta_secs();
@@ -452,16 +531,22 @@ fn animate_floating_damage_text(
     }
 }
 
+/// The tile layout never changes within a level — only `layout_generation`
+/// ticking (a brand-new dungeon, on startup/restart) should trigger
+/// re-stringifying all `GRID_WIDTH * GRID_HEIGHT` tile glyphs, not every
+/// turn's `level.is_changed()` (which also fires on player/enemy moves).
 #[allow(clippy::needless_pass_by_value)] // Bevy systems require Res<T> by value, not &Res<T>
 fn sync_tile_glyphs(
     level: Res<Level>,
+    mut last_synced_generation: Local<Option<u32>>,
     mut query: Query<(&TileGlyph, &mut Text2d, &mut TextColor)>,
 ) {
-    if !level.is_changed() {
+    if *last_synced_generation == Some(level.layout_generation) {
         return;
     }
+    *last_synced_generation = Some(level.layout_generation);
     for (tile_glyph, mut text, mut color) in &mut query {
-        let (glyph, tile_color) = tile_glyph_and_color(level.0.tiles[tile_glyph.index]);
+        let (glyph, tile_color) = tile_glyph_and_color(level.state.tiles[tile_glyph.index]);
         text.0 = glyph.to_string();
         color.0 = tile_color;
     }
@@ -475,7 +560,7 @@ fn sync_player_glyph(level: Res<Level>, mut query: Query<&mut Transform, With<Pl
     let Ok(mut transform) = query.single_mut() else {
         return;
     };
-    transform.translation = tile_translation(level.0.player.x, level.0.player.y, &level.0);
+    transform.translation = tile_translation(level.state.player.x, level.state.player.y, &level.state);
 }
 
 #[allow(clippy::needless_pass_by_value)] // Bevy systems require Res<T> by value, not &Res<T>
@@ -487,9 +572,9 @@ fn sync_enemy_glyph(
         return;
     }
     for (id, mut transform, mut visibility) in &mut query {
-        match level.0.enemies.get(id.0) {
+        match level.state.enemies.get(id.0) {
             Some(enemy) if enemy.hp > 0 => {
-                transform.translation = tile_translation(enemy.position.x, enemy.position.y, &level.0);
+                transform.translation = tile_translation(enemy.position.x, enemy.position.y, &level.state);
                 *visibility = Visibility::Visible;
             }
             _ => *visibility = Visibility::Hidden,
@@ -517,7 +602,7 @@ fn sync_player_hp_bar(
     if !level.is_changed() {
         return;
     }
-    let base = hp_bar_translation(level.0.player.x, level.0.player.y, &level.0);
+    let base = hp_bar_translation(level.state.player.x, level.state.player.y, &level.state);
     if let Ok(mut bg_transform) = bg_query.single_mut() {
         bg_transform.translation = base;
     }
@@ -526,7 +611,7 @@ fn sync_player_hp_bar(
             &mut sprite,
             &mut fg_transform,
             base + Vec3::new(0.0, 0.0, 0.1),
-            level.0.player_hp,
+            level.state.player_hp,
             PLAYER_STARTING_HP,
         );
     }
@@ -549,11 +634,11 @@ fn sync_enemy_hp_bar(
         return;
     }
     for (id, mut transform, mut visibility) in &mut bg_query {
-        let Some(enemy) = level.0.enemies.get(id.0) else {
+        let Some(enemy) = level.state.enemies.get(id.0) else {
             *visibility = Visibility::Hidden;
             continue;
         };
-        transform.translation = hp_bar_translation(enemy.position.x, enemy.position.y, &level.0);
+        transform.translation = hp_bar_translation(enemy.position.x, enemy.position.y, &level.state);
         *visibility = if enemy.hp > 0 {
             Visibility::Visible
         } else {
@@ -561,11 +646,11 @@ fn sync_enemy_hp_bar(
         };
     }
     for (id, mut sprite, mut transform, mut visibility) in &mut fg_query {
-        let Some(enemy) = level.0.enemies.get(id.0) else {
+        let Some(enemy) = level.state.enemies.get(id.0) else {
             *visibility = Visibility::Hidden;
             continue;
         };
-        let base = hp_bar_translation(enemy.position.x, enemy.position.y, &level.0);
+        let base = hp_bar_translation(enemy.position.x, enemy.position.y, &level.state);
         update_hp_bar_fg(
             &mut sprite,
             &mut transform,
@@ -583,16 +668,17 @@ fn sync_enemy_hp_bar(
 
 #[allow(clippy::needless_pass_by_value)] // Bevy systems require Res<T> by value, not &Res<T>
 fn handle_restart_input(keyboard: Res<ButtonInput<KeyCode>>, mut level: ResMut<Level>) {
-    if level.0.status == Status::Playing {
+    if level.state.status == Status::Playing {
         return;
     }
     if !keyboard.just_pressed(KeyCode::Enter) {
         return;
     }
-    level.0 = match level.0.status {
+    level.layout_generation += 1;
+    level.state = match level.state.status {
         Status::Died => generate_level(rand::random()),
         Status::Descended => {
-            generate_next_level(rand::random(), level.0.depth + 1, level.0.player_hp)
+            generate_next_level(rand::random(), level.state.depth + 1, level.state.player_hp)
         }
         Status::Playing => unreachable!("guarded above"),
     };
@@ -609,7 +695,7 @@ fn sync_restart_screen(
     let Ok((mut text, mut visibility)) = query.single_mut() else {
         return;
     };
-    match level.0.status {
+    match level.state.status {
         Status::Playing => {
             *visibility = Visibility::Hidden;
         }
@@ -620,7 +706,7 @@ fn sync_restart_screen(
         Status::Descended => {
             text.0 = format!(
                 "You reached the staircase! Press Enter to descend to depth {}.",
-                level.0.depth + 1
+                level.state.depth + 1
             );
             *visibility = Visibility::Visible;
         }

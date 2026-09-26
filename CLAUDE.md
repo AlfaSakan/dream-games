@@ -162,3 +162,25 @@ Issues live as GitHub issues in this repo (via the `gh` CLI). See `docs/agents/i
 ### Domain docs
 
 Single-context: `CONTEXT.md` + `docs/adr/` at the repo root. See `docs/agents/domain.md`.
+
+## Known Issues & Fixes: crypt-crawler (Bevy) resource usage
+
+`crates/crypt-crawler` is a 2D ASCII Classic Roguelike on Bevy 0.16. It went through four rounds of resource-usage debugging; each fix's root cause is non-obvious from the symptom alone, so it's recorded here to avoid re-diagnosing from scratch.
+
+1. **High CPU usage.**
+   Root cause: no frame-rate limiter anywhere — `WindowPlugin` never set `present_mode`, and there was no cap on the render/update loop, so Bevy ran `Update` continuously as fast as possible (including while idle on the "You died" screen). Two secondary causes on top: `sync_tile_glyphs` re-stringified the entire tile grid every turn because it gated on `level.is_changed()` (which fires on *any* field change, not just layout changes); and `spawn_floating_damage_text` spawned/despawned a brand-new entity per hit instead of reusing a pool.
+   Fix: added `bevy_framepace` (`FramepacePlugin` + `FramepaceSettings { limiter: Limiter::from_framerate(60.0) }`); gated `sync_tile_glyphs` on a `Local<Option<u32>>` compared against a `layout_generation: u32` field on the `Level` resource (bumped only when a brand-new dungeon is generated, not on `step()`); pre-spawned a fixed `FLOATING_TEXT_CAP` pool of hidden `FloatingDamageText` entities and toggled `Visibility` instead of spawn/despawn.
+
+2. **High memory usage (~250MB) after the CPU fix.**
+   Root cause: `bevy = "0.16.1"` with no `default-features = false` pulls in Bevy's *entire* default feature set — `bevy_audio` (rodio/cpal), `bevy_gilrs` (gamepad), `bevy_pbr`/`bevy_gltf`/`bevy_scene`/`bevy_animation` (3D/PBR + model loading + skeletal animation), `bevy_ui`/`bevy_picking`/`bevy_a11y` (retained-mode UI + accessibility) — none of which crypt-crawler uses (it only touches `Camera2d`, `Text2d`, solid-color `Sprite`, `Transform`, `Visibility`, `ButtonInput<KeyCode>`). Every one of those subsystems still initializes its own resources/caches at startup even when unused.
+   Fix: `bevy = { version = "0.16.1", default-features = false, features = ["bevy_asset", "bevy_winit", "bevy_render", "bevy_core_pipeline", "bevy_sprite", "bevy_text", "default_font", "multi_threaded", "x11"] }`. No code changes needed — `DefaultPlugins` conditionally includes plugins via Bevy's own `#[cfg(feature = ...)]`.
+
+3. **Stutter/jank after adding bevy_framepace.**
+   Root cause: `WindowPlugin`'s `Window` defaulted to `PresentMode::AutoVsync`. Once `bevy_framepace` was added, two independent frame-pacing mechanisms fought each other — VSync locking presentation to the display refresh, `bevy_framepace` independently sleeping the main thread to hit 60 FPS — a combination documented as causing jank in the Bevy community/issue tracker.
+   Fix: set `present_mode: PresentMode::AutoNoVsync` on the `Window` so `bevy_framepace` is the sole pacing authority. Safe for this game since it's static ASCII content — tearing risk is negligible.
+
+4. **Floating damage-number animation appearing "stuck"/not disappearing, even after the VSync fix.**
+   Root cause: `WinitSettings::desktop_app()` (added during fix #1 to save power when unfocused) sets `focused_mode: UpdateMode::Reactive`, **not** `Continuous` — confirmed via `bevy_winit` docs, contrary to the initial assumption when it was added. In `Reactive` mode, the entire `Update` schedule (including `Timer`-driven animation systems like `animate_floating_damage_text`/`tick_damage_flash`) only runs on a `wait` timeout or a new window/device/user event — *even while the window is focused and being played*. Between key presses, per-frame animation timers simply stop ticking, so a damage number freezes instead of drifting/fading over its 0.75s lifetime.
+   Fix: replaced `WinitSettings::desktop_app()` with an explicit `WinitSettings { focused_mode: UpdateMode::Continuous, unfocused_mode: UpdateMode::reactive_low_power(Duration::from_millis(100)) }` — keeps the power-saving behavior only when the window is *not* focused, restores full per-frame updates while playing.
+
+**Lesson:** when tuning Bevy's frame-pacing/power-saving knobs (`WinitSettings`, `PresentMode`, frame limiters), verify each one's actual documented behavior rather than assuming from its name — `desktop_app()` sounds like it should keep things smooth while focused, but its `focused_mode` is `Reactive`, which breaks any system that needs to tick every frame (timers, drift/fade animations).
