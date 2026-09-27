@@ -2,8 +2,8 @@ mod game;
 
 use bevy::prelude::*;
 use game::{
-    Direction, ENEMY_CAP, GameState, PLAYER_STARTING_HP, PlayerAction, Status, Tile,
-    generate_level, generate_next_level, step,
+    Direction, ENEMY_CAP, GameState, PlayerAction, RarityTier, Status, Tile, generate_level,
+    generate_next_level, step,
 };
 
 const TILE_SIZE: f32 = 24.0;
@@ -68,6 +68,18 @@ struct EnemyHpBarFg;
 
 #[derive(Component)]
 struct RestartScreenGlyph;
+
+/// One of the 3 reward-card choice lines shown while
+/// `Status::ChoosingReward`, tagged with its slot index (0/1/2) into
+/// `GameState::reward_offer`.
+#[derive(Component)]
+struct RewardCardGlyph(usize);
+
+const REWARD_CARD_LINE_HEIGHT: f32 = TILE_SIZE * 1.4;
+/// Vertical gap below the `RestartScreenGlyph` heading before the first
+/// reward-card line, so the two don't render on top of each other — both are
+/// otherwise centered at the same (0, 0) origin.
+const REWARD_CARD_HEADER_OFFSET: f32 = TILE_SIZE * 1.5;
 
 #[derive(Component)]
 struct DepthHud;
@@ -137,6 +149,7 @@ fn main() {
                 spawn_camera,
                 spawn_level,
                 spawn_restart_screen,
+                spawn_reward_screen,
                 spawn_hud,
                 spawn_floating_text_pool,
             ),
@@ -145,6 +158,7 @@ fn main() {
             Update,
             (
                 handle_input,
+                handle_reward_input,
                 handle_restart_input,
                 sync_tile_glyphs,
                 sync_player_glyph,
@@ -152,6 +166,7 @@ fn main() {
                 sync_player_hp_bar,
                 sync_enemy_hp_bar,
                 sync_restart_screen,
+                sync_reward_screen,
                 sync_depth_hud,
             )
                 .chain(),
@@ -176,6 +191,17 @@ fn tile_translation(x: i32, y: i32, state: &GameState) -> Vec3 {
         origin_y + y as f32 * TILE_SIZE + TILE_SIZE / 2.0,
         0.0,
     )
+}
+
+/// Tints a reward card's line by its rolled rarity, so a Legendary pick
+/// visibly stands out from a Common one at a glance.
+fn rarity_color(rarity: RarityTier) -> Color {
+    match rarity {
+        RarityTier::Common => Color::srgb(0.75, 0.75, 0.75),
+        RarityTier::Rare => Color::srgb(0.35, 0.55, 1.0),
+        RarityTier::SuperRare => Color::srgb(0.7, 0.35, 0.95),
+        RarityTier::Legendary => Color::srgb(1.0, 0.65, 0.15),
+    }
 }
 
 fn tile_glyph_and_color(tile: Tile) -> (&'static str, Color) {
@@ -333,6 +359,26 @@ fn spawn_restart_screen(mut commands: Commands) {
     ));
 }
 
+/// Pre-spawns the fixed 3-slot pool of reward-card choice lines, hidden until
+/// `Status::ChoosingReward`, mirroring `spawn_restart_screen`'s pattern.
+fn spawn_reward_screen(mut commands: Commands) {
+    for i in 0..3usize {
+        #[allow(clippy::cast_precision_loss)] // i is at most 2
+        let y = -REWARD_CARD_HEADER_OFFSET - REWARD_CARD_LINE_HEIGHT * i as f32;
+        commands.spawn((
+            Text2d::new(""),
+            TextFont {
+                font_size: TILE_SIZE * 0.8,
+                ..default()
+            },
+            TextColor(Color::WHITE),
+            Transform::from_translation(Vec3::new(0.0, y, 10.0)),
+            Visibility::Hidden,
+            RewardCardGlyph(i),
+        ));
+    }
+}
+
 /// Pre-spawns the fixed `FLOATING_TEXT_CAP` pool of floating-damage-number
 /// entities, all hidden, so `spawn_floating_damage_text` never needs to
 /// spawn a new entity per hit — see that function's doc comment.
@@ -470,6 +516,34 @@ fn handle_input(
         }
 
         level.state = next;
+    }
+}
+
+/// Picks reward slot 1/2/3 (number keys) while `Status::ChoosingReward`.
+/// A no-op while any other status is active — `step` itself also guards this,
+/// but checking here too avoids needlessly re-cloning `GameState` every frame.
+#[allow(clippy::needless_pass_by_value)] // Bevy systems require Res<T> by value, not &Res<T>
+fn handle_reward_input(keyboard: Res<ButtonInput<KeyCode>>, mut level: ResMut<Level>) {
+    if level.state.status != Status::ChoosingReward {
+        return;
+    }
+
+    let slot = if keyboard.just_pressed(KeyCode::Digit1) {
+        Some(0)
+    } else if keyboard.just_pressed(KeyCode::Digit2) {
+        Some(1)
+    } else if keyboard.just_pressed(KeyCode::Digit3) {
+        Some(2)
+    } else {
+        None
+    };
+
+    if let Some(slot) = slot {
+        level.state = step(
+            &level.state,
+            PlayerAction::PickReward(slot),
+            &mut rand::thread_rng(),
+        );
     }
 }
 
@@ -612,7 +686,7 @@ fn sync_player_hp_bar(
             &mut fg_transform,
             base + Vec3::new(0.0, 0.0, 0.1),
             level.state.player_hp,
-            PLAYER_STARTING_HP,
+            level.state.player_max_hp,
         );
     }
 }
@@ -668,7 +742,10 @@ fn sync_enemy_hp_bar(
 
 #[allow(clippy::needless_pass_by_value)] // Bevy systems require Res<T> by value, not &Res<T>
 fn handle_restart_input(keyboard: Res<ButtonInput<KeyCode>>, mut level: ResMut<Level>) {
-    if level.state.status == Status::Playing {
+    // Playing takes moves, not Enter; ChoosingReward takes number keys (see
+    // `handle_reward_input`) and only becomes Descended once a card is
+    // picked — the descend prompt isn't available before that.
+    if level.state.status == Status::Playing || level.state.status == Status::ChoosingReward {
         return;
     }
     if !keyboard.just_pressed(KeyCode::Enter) {
@@ -681,11 +758,12 @@ fn handle_restart_input(keyboard: Res<ButtonInput<KeyCode>>, mut level: ResMut<L
             rand::random(),
             level.state.depth + 1,
             level.state.player_hp,
+            level.state.player_max_hp,
             level.state.player_min_damage,
             level.state.player_max_damage,
             level.state.player_hit_chance,
         ),
-        Status::Playing => unreachable!("guarded above"),
+        Status::Playing | Status::ChoosingReward => unreachable!("guarded above"),
     };
 }
 
@@ -708,6 +786,10 @@ fn sync_restart_screen(
             text.0 = "You died. Press Enter to restart.".to_string();
             *visibility = Visibility::Visible;
         }
+        Status::ChoosingReward => {
+            text.0 = "Choose a reward — press 1, 2, or 3.".to_string();
+            *visibility = Visibility::Visible;
+        }
         Status::Descended => {
             text.0 = format!(
                 "You reached the staircase! Press Enter to descend to depth {}.",
@@ -715,5 +797,31 @@ fn sync_restart_screen(
             );
             *visibility = Visibility::Visible;
         }
+    }
+}
+
+/// Shows/updates the 3 reward-card choice lines while `Status::ChoosingReward`
+/// (name + rarity-scaled magnitude, tinted by rarity), hides them otherwise.
+#[allow(clippy::needless_pass_by_value)] // Bevy systems require Res<T> by value, not &Res<T>
+fn sync_reward_screen(
+    level: Res<Level>,
+    mut query: Query<(&RewardCardGlyph, &mut Text2d, &mut TextColor, &mut Visibility)>,
+) {
+    if !level.is_changed() {
+        return;
+    }
+    for (id, mut text, mut color, mut visibility) in &mut query {
+        let Status::ChoosingReward = level.state.status else {
+            *visibility = Visibility::Hidden;
+            continue;
+        };
+        let Some(offer) = level.state.reward_offer.and_then(|offer| offer.get(id.0).copied())
+        else {
+            *visibility = Visibility::Hidden;
+            continue;
+        };
+        text.0 = format!("{}. {} [{}]", id.0 + 1, offer.magnitude_label(), offer.rarity.name());
+        color.0 = rarity_color(offer.rarity);
+        *visibility = Visibility::Visible;
     }
 }

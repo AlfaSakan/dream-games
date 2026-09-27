@@ -6,6 +6,7 @@
 
 use rand::Rng;
 use rand::SeedableRng;
+use rand::distributions::{Distribution, WeightedIndex};
 use rand::rngs::StdRng;
 
 pub const GRID_WIDTH: i32 = 48;
@@ -29,6 +30,20 @@ const MAX_DAMAGE: i32 = 4;
 pub const PLAYER_STARTING_MIN_DAMAGE: i32 = MIN_DAMAGE;
 pub const PLAYER_STARTING_MAX_DAMAGE: i32 = MAX_DAMAGE;
 pub const PLAYER_STARTING_HIT_CHANCE: f64 = HIT_CHANCE;
+
+/// Rarity weights at `STARTING_DEPTH` and at/beyond `REWARD_RARITY_MAX_DEPTH`,
+/// indexed by `RarityTier::index` (Common, Rare, Super Rare, Legendary). Each
+/// slot's weights linearly interpolate between these across depth — see
+/// `rarity_weights_for_depth`.
+const REWARD_RARITY_START_WEIGHTS: [f64; 4] = [0.60, 0.30, 0.08, 0.02];
+const REWARD_RARITY_END_WEIGHTS: [f64; 4] = [0.20, 0.35, 0.30, 0.15];
+/// Depth at which the linear interpolation finishes and weights hold flat.
+const REWARD_RARITY_MAX_DEPTH: u32 = 15;
+
+/// Per-rarity effect magnitude tables, indexed by `RarityTier::index`.
+const MAX_HP_MAGNITUDE: [i32; 4] = [2, 4, 7, 12];
+const DAMAGE_MAGNITUDE: [i32; 4] = [1, 2, 3, 5];
+const HIT_CHANCE_MAGNITUDE: [f64; 4] = [0.05, 0.10, 0.15, 0.25];
 
 /// The depth a fresh run starts at.
 pub const STARTING_DEPTH: u32 = 1;
@@ -67,6 +82,91 @@ pub struct Position {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PlayerAction {
     Move(Direction),
+    /// Picks the offered `GameState::reward_offer` slot at this index (0/1/2,
+    /// matching the 1/2/3 keys). Only meaningful while `status` is
+    /// `Status::ChoosingReward` — a no-op otherwise, and a no-op for an
+    /// out-of-range index.
+    PickReward(usize),
+}
+
+/// One of four rarities a `RewardCardOffer` slot independently rolls at offer
+/// time — see `rarity_weights_for_depth`. Scales that slot's effect
+/// magnitude; never a fixed property of a card template.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RarityTier {
+    Common,
+    Rare,
+    SuperRare,
+    Legendary,
+}
+
+impl RarityTier {
+    const ALL: [RarityTier; 4] = [
+        RarityTier::Common,
+        RarityTier::Rare,
+        RarityTier::SuperRare,
+        RarityTier::Legendary,
+    ];
+
+    fn index(self) -> usize {
+        match self {
+            RarityTier::Common => 0,
+            RarityTier::Rare => 1,
+            RarityTier::SuperRare => 2,
+            RarityTier::Legendary => 3,
+        }
+    }
+
+    pub fn name(self) -> &'static str {
+        match self {
+            RarityTier::Common => "Common",
+            RarityTier::Rare => "Rare",
+            RarityTier::SuperRare => "Super Rare",
+            RarityTier::Legendary => "Legendary",
+        }
+    }
+}
+
+/// The 3 Stat-Modifier Card templates offered on reaching the staircase.
+/// Always eligible and stack additively across repeated picks — unlike Skill
+/// Cards (out of scope for this ticket, see issue #19/#21).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StatModifierCard {
+    MaxHp,
+    Damage,
+    HitChance,
+}
+
+impl StatModifierCard {
+    const ALL: [StatModifierCard; 3] = [
+        StatModifierCard::MaxHp,
+        StatModifierCard::Damage,
+        StatModifierCard::HitChance,
+    ];
+}
+
+/// A single offered reward-card slot: a template paired with its
+/// independently-rolled rarity for this offer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RewardCardOffer {
+    pub card: StatModifierCard,
+    pub rarity: RarityTier,
+}
+
+impl RewardCardOffer {
+    /// Human-readable magnitude this offer would apply if picked, e.g.
+    /// `"+12 Max HP"` or `"+25% Hit Chance"`.
+    #[allow(clippy::cast_possible_truncation, clippy::cast_precision_loss)] // percentage values are small, exact multiples of 5
+    pub fn magnitude_label(self) -> String {
+        let idx = self.rarity.index();
+        match self.card {
+            StatModifierCard::MaxHp => format!("+{} Max HP", MAX_HP_MAGNITUDE[idx]),
+            StatModifierCard::Damage => format!("+{} Damage", DAMAGE_MAGNITUDE[idx]),
+            StatModifierCard::HitChance => {
+                format!("+{}% Hit Chance", (HIT_CHANCE_MAGNITUDE[idx] * 100.0).round() as i32)
+            }
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -81,12 +181,15 @@ pub enum Direction {
 /// awaiting a restart. `step` never mutates `status` back to `Playing` —
 /// only `generate_level`/`generate_next_level` produce a `Playing` state.
 /// Death ends the run outright (a fresh `generate_level` call is required);
-/// reaching the staircase (`Descended`) advances to the next depth via
-/// `generate_next_level`, carrying the player's HP forward.
+/// reaching the staircase enters `ChoosingReward` first — a `PickReward`
+/// action there resolves to `Descended`, which then advances to the next
+/// depth via `generate_next_level`, carrying the player's HP and combat
+/// stats forward.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Status {
     Playing,
     Died,
+    ChoosingReward,
     Descended,
 }
 
@@ -121,11 +224,16 @@ pub struct GameState {
     pub tiles: Vec<Tile>,
     pub player: Position,
     pub player_hp: i32,
+    /// The player's max HP, raised (and topped up into `player_hp` by the
+    /// same amount) by picking a `+Max HP` reward. Seeded from
+    /// `PLAYER_STARTING_HP` and carried forward across depths exactly like
+    /// `player_hp` itself.
+    pub player_max_hp: i32,
     /// The player's own damage range and hit chance, distinct from the
     /// enemy-facing `MIN_DAMAGE`/`MAX_DAMAGE`/`HIT_CHANCE` constants. Seeded
     /// from `PLAYER_STARTING_*` in `generate_level` and carried forward
-    /// across depths via `generate_next_level`, exactly like `player_hp` —
-    /// see ticket #2, which will let cards modify these mid-run.
+    /// across depths via `generate_next_level`. Raised by `+Damage`/`+Hit
+    /// Chance` reward picks, stacking additively across repeated picks.
     pub player_min_damage: i32,
     pub player_max_damage: i32,
     pub player_hit_chance: f64,
@@ -136,6 +244,13 @@ pub struct GameState {
     pub player_damage_taken: i32,
     pub staircase: Position,
     pub status: Status,
+    /// The 3 reward cards offered on reaching the staircase this depth. Set
+    /// by `step` when `status` becomes `ChoosingReward`; consumed (set back
+    /// to `None`) by the `PickReward` action that resolves it to `Descended`.
+    /// Always `None` outside `ChoosingReward` — in particular, a fresh
+    /// `generate_level`/`generate_next_level` never carries an old offer
+    /// forward.
+    pub reward_offer: Option<[RewardCardOffer; 3]>,
     /// 1-indexed dungeon depth. Increments each time the player descends via
     /// the staircase (`generate_next_level`), resets to `STARTING_DEPTH` on
     /// death/new run (`generate_level`).
@@ -230,6 +345,7 @@ pub fn generate_level(seed: u64) -> GameState {
         seed,
         STARTING_DEPTH,
         PLAYER_STARTING_HP,
+        PLAYER_STARTING_HP,
         PLAYER_STARTING_MIN_DAMAGE,
         PLAYER_STARTING_MAX_DAMAGE,
         PLAYER_STARTING_HIT_CHANCE,
@@ -237,14 +353,16 @@ pub fn generate_level(seed: u64) -> GameState {
 }
 
 /// Builds the next dungeon level after the player descends: a fresh layout
-/// for `seed`, `depth` scaling enemy count/HP, and the player's HP and
-/// combat stats carried forward unchanged rather than reset — descending
+/// for `seed`, `depth` scaling enemy count/HP, and the player's HP, max HP,
+/// and combat stats carried forward unchanged rather than reset — descending
 /// must not heal, harm, or reset the player relative to how they left the
 /// previous level.
+#[allow(clippy::too_many_arguments)] // each carries a distinct piece of player state forward, mirroring player_hp
 pub fn generate_next_level(
     seed: u64,
     depth: u32,
     player_hp: i32,
+    player_max_hp: i32,
     player_min_damage: i32,
     player_max_damage: i32,
     player_hit_chance: f64,
@@ -253,16 +371,19 @@ pub fn generate_next_level(
         seed,
         depth,
         player_hp,
+        player_max_hp,
         player_min_damage,
         player_max_damage,
         player_hit_chance,
     )
 }
 
+#[allow(clippy::too_many_arguments)] // each carries a distinct piece of player state forward, mirroring player_hp
 fn generate_dungeon(
     seed: u64,
     depth: u32,
     player_hp: i32,
+    player_max_hp: i32,
     player_min_damage: i32,
     player_max_damage: i32,
     player_hit_chance: f64,
@@ -347,6 +468,7 @@ fn generate_dungeon(
         tiles,
         player: entrance,
         player_hp,
+        player_max_hp,
         player_min_damage,
         player_max_damage,
         player_hit_chance,
@@ -354,6 +476,7 @@ fn generate_dungeon(
         player_damage_taken: 0,
         staircase,
         status: Status::Playing,
+        reward_offer: None,
         depth,
     }
 }
@@ -381,6 +504,107 @@ fn find_floor_tile_other_than(
         }
     }
     panic!("generate_dungeon: no floor tile available for enemy placement");
+}
+
+/// Rarity weights (Common/Rare/Super Rare/Legendary, summing to 1.0) for
+/// offers generated at `depth`. Linearly interpolates from
+/// `REWARD_RARITY_START_WEIGHTS` at depth 1 to `REWARD_RARITY_END_WEIGHTS` at
+/// `REWARD_RARITY_MAX_DEPTH`, then holds flat beyond it.
+#[allow(clippy::cast_precision_loss)] // depth is a small counter, far below f64's mantissa
+fn rarity_weights_for_depth(depth: u32) -> [f64; 4] {
+    let steps = f64::from(REWARD_RARITY_MAX_DEPTH - 1);
+    let progress = f64::from(depth.saturating_sub(1).min(REWARD_RARITY_MAX_DEPTH - 1)) / steps;
+    let mut weights = [0.0; 4];
+    for i in 0..4 {
+        weights[i] = REWARD_RARITY_START_WEIGHTS[i]
+            + (REWARD_RARITY_END_WEIGHTS[i] - REWARD_RARITY_START_WEIGHTS[i]) * progress;
+    }
+    weights
+}
+
+/// Rolls one `RarityTier` from `weights` (all non-negative, summing to a
+/// positive total).
+fn roll_rarity(weights: [f64; 4], rng: &mut impl Rng) -> RarityTier {
+    let distribution = WeightedIndex::new(weights)
+        .expect("rarity weights must be non-negative and sum to a positive total");
+    RarityTier::ALL[distribution.sample(rng)]
+}
+
+/// Draws a fresh 3-card reward offer for reaching the staircase at `depth`:
+/// the 3 Stat-Modifier templates in random order (so no template repeats
+/// within one offer — trivially true today since there are exactly 3), each
+/// independently rolling a `RarityTier` from `depth`-scaled weights.
+pub fn generate_reward_offer(depth: u32, rng: &mut impl Rng) -> [RewardCardOffer; 3] {
+    let weights = rarity_weights_for_depth(depth);
+    let mut templates = StatModifierCard::ALL;
+    for i in (1..templates.len()).rev() {
+        let j = rng.gen_range(0..=i);
+        templates.swap(i, j);
+    }
+    [
+        RewardCardOffer {
+            card: templates[0],
+            rarity: roll_rarity(weights, rng),
+        },
+        RewardCardOffer {
+            card: templates[1],
+            rarity: roll_rarity(weights, rng),
+        },
+        RewardCardOffer {
+            card: templates[2],
+            rarity: roll_rarity(weights, rng),
+        },
+    ]
+}
+
+/// Resets the per-turn hit-feedback fields (`player_damage_taken` and every
+/// `Enemy::damage_taken`) to 0 — rendering-only signals that must never leak
+/// past the turn that produced them, regardless of which action resolved it.
+fn reset_flash_fields(state: &mut GameState) {
+    state.player_damage_taken = 0;
+    for enemy in &mut state.enemies {
+        enemy.damage_taken = 0;
+    }
+}
+
+/// Applies the effect of picking reward slot `slot` (0/1/2) and resolves the
+/// offer: clears `reward_offer` and transitions to `Status::Descended`. A
+/// no-op (state returned unchanged aside from per-turn flash-field resets)
+/// if there is no offer to pick from or `slot` is out of range.
+fn apply_reward_pick(state: &GameState, slot: usize) -> GameState {
+    let mut next = state.clone();
+    reset_flash_fields(&mut next);
+
+    let Some(offer) = next.reward_offer else {
+        return next;
+    };
+    let Some(picked) = offer.get(slot).copied() else {
+        return next;
+    };
+
+    let idx = picked.rarity.index();
+    match picked.card {
+        StatModifierCard::MaxHp => {
+            let amount = MAX_HP_MAGNITUDE[idx];
+            next.player_max_hp += amount;
+            next.player_hp += amount;
+        }
+        StatModifierCard::Damage => {
+            let amount = DAMAGE_MAGNITUDE[idx];
+            next.player_min_damage += amount;
+            next.player_max_damage += amount;
+        }
+        StatModifierCard::HitChance => {
+            // Clamped to 1.0 — `resolve_attack` feeds this straight into
+            // `Rng::gen_bool`, which panics for any probability above 1.0,
+            // and stacking picks would otherwise exceed it past a few picks.
+            next.player_hit_chance = (next.player_hit_chance + HIT_CHANCE_MAGNITUDE[idx]).min(1.0);
+        }
+    }
+
+    next.reward_offer = None;
+    next.status = Status::Descended;
+    next
 }
 
 /// Rolls a hit-chance check, then a damage-range roll on hit, applying
@@ -423,6 +647,24 @@ fn step_toward(from: Position, to: Position) -> Position {
     }
 }
 
+/// Dispatches one player action against the current `status`: a `Move`
+/// while `Playing` resolves a full turn (see `resolve_turn`); a `PickReward`
+/// while `ChoosingReward` resolves the offer (see `apply_reward_pick`). Any
+/// other combination — including every action once the run has ended
+/// (`Died`) — is a no-op, returned unchanged aside from resetting the
+/// per-turn flash fields (`player_damage_taken`, `Enemy::damage_taken`).
+pub fn step(state: &GameState, action: PlayerAction, rng: &mut impl Rng) -> GameState {
+    match (state.status, action) {
+        (Status::ChoosingReward, PlayerAction::PickReward(slot)) => apply_reward_pick(state, slot),
+        (Status::Playing, PlayerAction::Move(direction)) => resolve_turn(state, direction, rng),
+        _ => {
+            let mut unchanged = state.clone();
+            reset_flash_fields(&mut unchanged);
+            unchanged
+        }
+    }
+}
+
 /// Resolves one full turn: the player attempts to move one tile — moving
 /// into the (living) enemy's tile bump-attacks it instead of moving — then,
 /// if still alive, the enemy takes its turn: it moves one tile toward the
@@ -430,28 +672,15 @@ fn step_toward(from: Position, to: Position) -> Position {
 /// Movement into a wall or out of bounds leaves the mover in place.
 ///
 /// Once the player's HP reaches zero or below, `status` becomes `Died`; if
-/// the player reaches the staircase, `status` becomes `Descended`. A
-/// same-turn kill takes precedence over descending — permadeath is
-/// terminal even if the player reached the stairs before the enemy's
-/// counterattack landed. A `state` that has already ended (`status` is not
-/// `Playing`) is returned unchanged — a finished run cannot take more turns.
-pub fn step(state: &GameState, action: PlayerAction, rng: &mut impl Rng) -> GameState {
-    if state.status != Status::Playing {
-        let mut unchanged = state.clone();
-        unchanged.player_damage_taken = 0;
-        for enemy in &mut unchanged.enemies {
-            enemy.damage_taken = 0;
-        }
-        return unchanged;
-    }
-
+/// the player reaches the staircase, `status` becomes `ChoosingReward` and a
+/// fresh `reward_offer` is rolled for the current `depth`. A same-turn kill
+/// takes precedence over reaching the staircase — permadeath is terminal
+/// even if the player reached the stairs before the enemy's counterattack
+/// landed.
+fn resolve_turn(state: &GameState, direction: Direction, rng: &mut impl Rng) -> GameState {
     let mut next = state.clone();
-    next.player_damage_taken = 0;
-    for enemy in &mut next.enemies {
-        enemy.damage_taken = 0;
-    }
+    reset_flash_fields(&mut next);
 
-    let PlayerAction::Move(direction) = action;
     let (dx, dy) = direction.delta();
     let candidate = Position {
         x: state.player.x + dx,
@@ -503,7 +732,8 @@ pub fn step(state: &GameState, action: PlayerAction, rng: &mut impl Rng) -> Game
     if next.player_hp <= 0 {
         next.status = Status::Died;
     } else if next.player == next.staircase {
-        next.status = Status::Descended;
+        next.status = Status::ChoosingReward;
+        next.reward_offer = Some(generate_reward_offer(next.depth, rng));
     }
 
     next
@@ -636,6 +866,7 @@ mod tests {
             tiles: vec![Tile::Floor; 5],
             player: Position { x: 1, y: 0 },
             player_hp: PLAYER_STARTING_HP,
+            player_max_hp: PLAYER_STARTING_HP,
             player_min_damage: PLAYER_STARTING_MIN_DAMAGE,
             player_max_damage: PLAYER_STARTING_MAX_DAMAGE,
             player_hit_chance: PLAYER_STARTING_HIT_CHANCE,
@@ -648,6 +879,7 @@ mod tests {
             player_damage_taken: 0,
             staircase: Position { x: 4, y: 0 },
             status: Status::Playing,
+            reward_offer: None,
             depth: 1,
         }
     }
@@ -687,6 +919,7 @@ mod tests {
             ],
             player: Position { x: 1, y: 1 },
             player_hp: PLAYER_STARTING_HP,
+            player_max_hp: PLAYER_STARTING_HP,
             player_min_damage: PLAYER_STARTING_MIN_DAMAGE,
             player_max_damage: PLAYER_STARTING_MAX_DAMAGE,
             player_hit_chance: PLAYER_STARTING_HIT_CHANCE,
@@ -699,6 +932,7 @@ mod tests {
             player_damage_taken: 0,
             staircase: Position { x: 1, y: 1 },
             status: Status::Playing,
+            reward_offer: None,
             depth: 1,
         };
         let before = state.player;
@@ -716,6 +950,7 @@ mod tests {
             tiles: vec![Tile::Floor],
             player: Position { x: 0, y: 0 },
             player_hp: PLAYER_STARTING_HP,
+            player_max_hp: PLAYER_STARTING_HP,
             player_min_damage: PLAYER_STARTING_MIN_DAMAGE,
             player_max_damage: PLAYER_STARTING_MAX_DAMAGE,
             player_hit_chance: PLAYER_STARTING_HIT_CHANCE,
@@ -728,6 +963,7 @@ mod tests {
             player_damage_taken: 0,
             staircase: Position { x: 0, y: 0 },
             status: Status::Playing,
+            reward_offer: None,
             depth: 1,
         };
         for direction in [
@@ -930,6 +1166,7 @@ mod tests {
             tiles: vec![Tile::Floor; 4],
             player: Position { x: 1, y: 0 },
             player_hp: 1,
+            player_max_hp: 1,
             player_min_damage: PLAYER_STARTING_MIN_DAMAGE,
             player_max_damage: PLAYER_STARTING_MAX_DAMAGE,
             player_hit_chance: PLAYER_STARTING_HIT_CHANCE,
@@ -942,6 +1179,7 @@ mod tests {
             player_damage_taken: 0,
             staircase: Position { x: 0, y: 0 },
             status: Status::Playing,
+            reward_offer: None,
             depth: 1,
         };
         let seed = (0..1000u64)
@@ -958,16 +1196,18 @@ mod tests {
         assert!(next.player_hp <= 0);
     }
 
-    #[test]
-    fn step_sets_descended_when_player_reaches_the_staircase() {
-        // Enemy already defeated, so combat is fully bypassed — isolates the
-        // staircase transition from any rng-dependent combat outcome.
-        let state = GameState {
+    /// A tiny hand-built 3x1 corridor with the player one tile from the
+    /// staircase and its only enemy already defeated, so combat is fully
+    /// bypassed — isolates the staircase transition from any rng-dependent
+    /// combat outcome. Used by the reward-offer tests below too.
+    fn staircase_adjacent_state() -> GameState {
+        GameState {
             width: 3,
             height: 1,
             tiles: vec![Tile::Floor, Tile::Floor, Tile::Staircase],
             player: Position { x: 1, y: 0 },
             player_hp: PLAYER_STARTING_HP,
+            player_max_hp: PLAYER_STARTING_HP,
             player_min_damage: PLAYER_STARTING_MIN_DAMAGE,
             player_max_damage: PLAYER_STARTING_MAX_DAMAGE,
             player_hit_chance: PLAYER_STARTING_HIT_CHANCE,
@@ -980,12 +1220,22 @@ mod tests {
             player_damage_taken: 0,
             staircase: Position { x: 2, y: 0 },
             status: Status::Playing,
+            reward_offer: None,
             depth: 1,
-        };
+        }
+    }
+
+    #[test]
+    fn step_sets_choosing_reward_when_player_reaches_the_staircase() {
+        let state = staircase_adjacent_state();
         let mut rng = StdRng::seed_from_u64(0);
         let next = step(&state, PlayerAction::Move(Direction::Right), &mut rng);
         assert_eq!(next.player, Position { x: 2, y: 0 });
-        assert_eq!(next.status, Status::Descended);
+        assert_eq!(next.status, Status::ChoosingReward);
+        assert!(
+            next.reward_offer.is_some(),
+            "reaching the staircase must roll a reward offer"
+        );
     }
 
     #[test]
@@ -993,14 +1243,15 @@ mod tests {
         // Player steps onto the staircase; a separate, still-living enemy
         // one tile further along then bump-attacks the player on its chase
         // step. When that attack is a killing hit, status must resolve to
-        // Died, not Descended, even though the player reached the stairs
-        // this same turn.
+        // Died, not ChoosingReward, even though the player reached the
+        // stairs this same turn.
         let state = GameState {
             width: 4,
             height: 1,
             tiles: vec![Tile::Floor, Tile::Floor, Tile::Staircase, Tile::Floor],
             player: Position { x: 1, y: 0 },
             player_hp: 1,
+            player_max_hp: 1,
             player_min_damage: PLAYER_STARTING_MIN_DAMAGE,
             player_max_damage: PLAYER_STARTING_MAX_DAMAGE,
             player_hit_chance: PLAYER_STARTING_HIT_CHANCE,
@@ -1013,6 +1264,7 @@ mod tests {
             player_damage_taken: 0,
             staircase: Position { x: 2, y: 0 },
             status: Status::Playing,
+            reward_offer: None,
             depth: 1,
         };
         let seed = (0..1000u64)
@@ -1033,7 +1285,7 @@ mod tests {
         assert_eq!(
             next.status,
             Status::Died,
-            "a same-turn kill must take precedence over descending"
+            "a same-turn kill must take precedence over reaching the staircase"
         );
     }
 
@@ -1045,6 +1297,7 @@ mod tests {
             tiles: vec![Tile::Floor; 3],
             player: Position { x: 1, y: 0 },
             player_hp: 0,
+            player_max_hp: 0,
             player_min_damage: PLAYER_STARTING_MIN_DAMAGE,
             player_max_damage: PLAYER_STARTING_MAX_DAMAGE,
             player_hit_chance: PLAYER_STARTING_HIT_CHANCE,
@@ -1057,6 +1310,7 @@ mod tests {
             player_damage_taken: 0,
             staircase: Position { x: 0, y: 0 },
             status: Status::Died,
+            reward_offer: None,
             depth: 1,
         };
         let mut rng = StdRng::seed_from_u64(0);
@@ -1085,6 +1339,7 @@ mod tests {
             1,
             base.depth + 1,
             base.player_hp,
+            base.player_max_hp,
             base.player_min_damage,
             base.player_max_damage,
             base.player_hit_chance,
@@ -1098,6 +1353,7 @@ mod tests {
             1,
             2,
             7,
+            PLAYER_STARTING_HP,
             PLAYER_STARTING_MIN_DAMAGE,
             PLAYER_STARTING_MAX_DAMAGE,
             PLAYER_STARTING_HIT_CHANCE,
@@ -1108,6 +1364,7 @@ mod tests {
     #[test]
     fn generate_level_seeds_player_combat_stats_from_defaults() {
         let state = generate_level(0);
+        assert_eq!(state.player_max_hp, PLAYER_STARTING_HP);
         assert_eq!(state.player_min_damage, PLAYER_STARTING_MIN_DAMAGE);
         assert_eq!(state.player_max_damage, PLAYER_STARTING_MAX_DAMAGE);
         #[allow(clippy::float_cmp)] // value is carried through unchanged, not computed
@@ -1118,7 +1375,8 @@ mod tests {
 
     #[test]
     fn generate_next_level_carries_forward_player_combat_stats() {
-        let next = generate_next_level(1, 2, PLAYER_STARTING_HP, 3, 9, 0.5);
+        let next = generate_next_level(1, 2, PLAYER_STARTING_HP, 20, 3, 9, 0.5);
+        assert_eq!(next.player_max_hp, 20);
         assert_eq!(next.player_min_damage, 3);
         assert_eq!(next.player_max_damage, 9);
         #[allow(clippy::float_cmp)] // value is carried through unchanged, not computed
@@ -1188,6 +1446,7 @@ mod tests {
                     seed,
                     depth,
                     PLAYER_STARTING_HP,
+                    PLAYER_STARTING_HP,
                     PLAYER_STARTING_MIN_DAMAGE,
                     PLAYER_STARTING_MAX_DAMAGE,
                     PLAYER_STARTING_HIT_CHANCE,
@@ -1211,6 +1470,7 @@ mod tests {
             tiles: vec![Tile::Floor; 3],
             player: Position { x: 1, y: 0 },
             player_hp: PLAYER_STARTING_HP,
+            player_max_hp: PLAYER_STARTING_HP,
             player_min_damage: PLAYER_STARTING_MIN_DAMAGE,
             player_max_damage: PLAYER_STARTING_MAX_DAMAGE,
             player_hit_chance: PLAYER_STARTING_HIT_CHANCE,
@@ -1231,6 +1491,7 @@ mod tests {
             player_damage_taken: 0,
             staircase: Position { x: 1, y: 0 },
             status: Status::Playing,
+            reward_offer: None,
             depth: 1,
         };
         let mut both_hit_in_one_turn = false;
@@ -1264,6 +1525,7 @@ mod tests {
             tiles: vec![Tile::Floor; 5],
             player: Position { x: 4, y: 0 },
             player_hp: PLAYER_STARTING_HP,
+            player_max_hp: PLAYER_STARTING_HP,
             player_min_damage: PLAYER_STARTING_MIN_DAMAGE,
             player_max_damage: PLAYER_STARTING_MAX_DAMAGE,
             player_hit_chance: PLAYER_STARTING_HIT_CHANCE,
@@ -1284,6 +1546,7 @@ mod tests {
             player_damage_taken: 0,
             staircase: Position { x: 4, y: 0 },
             status: Status::Playing,
+            reward_offer: None,
             depth: 1,
         };
         // Player can't move (blocked by the wall boundary above), isolating
@@ -1294,5 +1557,280 @@ mod tests {
             next.enemies[0].position, next.enemies[1].position,
             "enemies must not occupy the same tile after chasing"
         );
+    }
+
+    #[test]
+    fn reward_offer_always_has_three_distinct_stat_modifier_cards() {
+        for depth in [1u32, 8, 15, 30] {
+            for seed in 0..500u64 {
+                let mut rng = StdRng::seed_from_u64(seed);
+                let offer = generate_reward_offer(depth, &mut rng);
+                let mut cards = offer.map(|slot| slot.card);
+                cards.sort_by_key(|card| match card {
+                    StatModifierCard::MaxHp => 0,
+                    StatModifierCard::Damage => 1,
+                    StatModifierCard::HitChance => 2,
+                });
+                assert_eq!(
+                    cards,
+                    [
+                        StatModifierCard::MaxHp,
+                        StatModifierCard::Damage,
+                        StatModifierCard::HitChance
+                    ],
+                    "depth {depth} seed {seed} produced a duplicate or missing template"
+                );
+            }
+        }
+    }
+
+    /// Counts how many of `N` seeded rolls at `depth` land each rarity tier,
+    /// indexed like `RarityTier::index` (Common, Rare, Super Rare,
+    /// Legendary).
+    fn rarity_roll_counts(depth: u32, samples: u64) -> [u64; 4] {
+        let weights = rarity_weights_for_depth(depth);
+        let mut counts = [0u64; 4];
+        for seed in 0..samples {
+            let mut rng = StdRng::seed_from_u64(seed);
+            let rarity = roll_rarity(weights, &mut rng);
+            counts[rarity.index()] += 1;
+        }
+        counts
+    }
+
+    #[test]
+    fn rarity_weights_match_the_documented_endpoints_at_depth_one_and_fifteen() {
+        const SAMPLES: u64 = 20_000;
+        const TOLERANCE: f64 = 0.02; // 2 percentage points
+
+        let assert_matches = |depth: u32, expected: [f64; 4]| {
+            let counts = rarity_roll_counts(depth, SAMPLES);
+            #[allow(clippy::cast_precision_loss)] // SAMPLES is a small constant
+            for (i, &expected_weight) in expected.iter().enumerate() {
+                let observed = counts[i] as f64 / SAMPLES as f64;
+                assert!(
+                    (observed - expected_weight).abs() < TOLERANCE,
+                    "depth {depth} tier {i}: expected ~{expected_weight}, observed {observed}"
+                );
+            }
+        };
+
+        assert_matches(1, REWARD_RARITY_START_WEIGHTS);
+        assert_matches(15, REWARD_RARITY_END_WEIGHTS);
+        // Holds flat beyond depth 15.
+        assert_matches(30, REWARD_RARITY_END_WEIGHTS);
+    }
+
+    #[test]
+    fn rarity_weights_at_an_intermediate_depth_fall_strictly_between_the_endpoints() {
+        const SAMPLES: u64 = 20_000;
+        let depth_1 = rarity_roll_counts(1, SAMPLES);
+        let depth_8 = rarity_roll_counts(8, SAMPLES);
+        let depth_15 = rarity_roll_counts(15, SAMPLES);
+
+        for i in 0..4 {
+            let (lo, hi) = if depth_1[i] < depth_15[i] {
+                (depth_1[i], depth_15[i])
+            } else {
+                (depth_15[i], depth_1[i])
+            };
+            assert!(
+                depth_8[i] > lo && depth_8[i] < hi,
+                "tier {i}: depth 8 count {} expected strictly between depth 1 ({lo}) and depth 15 ({hi})",
+                depth_8[i]
+            );
+        }
+    }
+
+    #[test]
+    fn hit_chance_picks_are_clamped_to_one_hundred_percent() {
+        // Stacking Legendary +Hit Chance picks (0.25 each) past 4 picks would
+        // otherwise push player_hit_chance above 1.0, which `resolve_attack`
+        // feeds straight into `Rng::gen_bool` — panicking for any value
+        // outside 0.0..=1.0.
+        let mut state = staircase_adjacent_state();
+        state.player_hit_chance = 0.9;
+        state.status = Status::ChoosingReward;
+        state.reward_offer = Some([
+            RewardCardOffer {
+                card: StatModifierCard::HitChance,
+                rarity: RarityTier::Legendary,
+            },
+            RewardCardOffer { card: StatModifierCard::MaxHp, rarity: RarityTier::Common },
+            RewardCardOffer { card: StatModifierCard::Damage, rarity: RarityTier::Common },
+        ]);
+
+        let mut rng = StdRng::seed_from_u64(0);
+        let next = step(&state, PlayerAction::PickReward(0), &mut rng);
+        #[allow(clippy::float_cmp)] // exact clamp target, not an accumulated computation
+        {
+            assert_eq!(next.player_hit_chance, 1.0);
+        }
+
+        // Must not panic: a hit chance of exactly 1.0 is a valid `gen_bool`
+        // probability.
+        let mut next_turn_state = staircase_adjacent_state();
+        next_turn_state.player_hit_chance = next.player_hit_chance;
+        next_turn_state.enemies[0].hp = ENEMY_STARTING_HP;
+        let _ = step(&next_turn_state, PlayerAction::Move(Direction::Left), &mut rng);
+    }
+
+    #[test]
+    fn reward_pick_magnitude_matches_the_documented_table_per_rarity() {
+        let cases = [
+            (RarityTier::Common, 2, 1, 0.05),
+            (RarityTier::Rare, 4, 2, 0.10),
+            (RarityTier::SuperRare, 7, 3, 0.15),
+            (RarityTier::Legendary, 12, 5, 0.25),
+        ];
+
+        for (rarity, expected_hp, expected_damage, expected_hit_chance) in cases {
+            let mut state = staircase_adjacent_state();
+            state.status = Status::ChoosingReward;
+            state.reward_offer = Some([
+                RewardCardOffer { card: StatModifierCard::MaxHp, rarity },
+                RewardCardOffer { card: StatModifierCard::Damage, rarity },
+                RewardCardOffer { card: StatModifierCard::HitChance, rarity },
+            ]);
+
+            let mut rng = StdRng::seed_from_u64(0);
+            let after_hp = step(&state, PlayerAction::PickReward(0), &mut rng);
+            assert_eq!(after_hp.player_max_hp, state.player_max_hp + expected_hp);
+            assert_eq!(after_hp.player_hp, state.player_hp + expected_hp);
+
+            let after_damage = step(&state, PlayerAction::PickReward(1), &mut rng);
+            assert_eq!(
+                after_damage.player_min_damage,
+                state.player_min_damage + expected_damage
+            );
+            assert_eq!(
+                after_damage.player_max_damage,
+                state.player_max_damage + expected_damage
+            );
+
+            let after_hit_chance = step(&state, PlayerAction::PickReward(2), &mut rng);
+            #[allow(clippy::float_cmp)] // both sides are sums of exact table constants
+            {
+                assert_eq!(
+                    after_hit_chance.player_hit_chance,
+                    state.player_hit_chance + expected_hit_chance
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn picking_a_reward_clears_the_offer_and_transitions_to_descended() {
+        let mut state = staircase_adjacent_state();
+        state.status = Status::ChoosingReward;
+        state.reward_offer = Some([
+            RewardCardOffer { card: StatModifierCard::MaxHp, rarity: RarityTier::Common },
+            RewardCardOffer { card: StatModifierCard::Damage, rarity: RarityTier::Common },
+            RewardCardOffer { card: StatModifierCard::HitChance, rarity: RarityTier::Common },
+        ]);
+        let mut rng = StdRng::seed_from_u64(0);
+        let next = step(&state, PlayerAction::PickReward(0), &mut rng);
+        assert_eq!(next.status, Status::Descended);
+        assert!(next.reward_offer.is_none());
+    }
+
+    #[test]
+    fn stat_modifier_picks_stack_additively_across_multiple_picks() {
+        let mut state = staircase_adjacent_state();
+        state.status = Status::ChoosingReward;
+        state.reward_offer = Some([
+            RewardCardOffer {
+                card: StatModifierCard::Damage,
+                rarity: RarityTier::Common,
+            },
+            RewardCardOffer { card: StatModifierCard::MaxHp, rarity: RarityTier::Common },
+            RewardCardOffer {
+                card: StatModifierCard::HitChance,
+                rarity: RarityTier::Common,
+            },
+        ]);
+        let mut rng = StdRng::seed_from_u64(0);
+
+        let after_first_pick = step(&state, PlayerAction::PickReward(0), &mut rng);
+        assert_eq!(
+            after_first_pick.player_min_damage,
+            state.player_min_damage + 1
+        );
+
+        // Simulate reaching a second staircase with the same offer.
+        let mut second_offer_state = after_first_pick;
+        second_offer_state.status = Status::ChoosingReward;
+        second_offer_state.reward_offer = Some([
+            RewardCardOffer {
+                card: StatModifierCard::Damage,
+                rarity: RarityTier::Common,
+            },
+            RewardCardOffer { card: StatModifierCard::MaxHp, rarity: RarityTier::Common },
+            RewardCardOffer {
+                card: StatModifierCard::HitChance,
+                rarity: RarityTier::Common,
+            },
+        ]);
+        let after_second_pick = step(&second_offer_state, PlayerAction::PickReward(0), &mut rng);
+        assert_eq!(
+            after_second_pick.player_min_damage,
+            state.player_min_damage + 2,
+            "picking the same Stat-Modifier card twice must stack additively"
+        );
+    }
+
+    #[test]
+    fn picking_an_out_of_range_reward_slot_is_a_no_op() {
+        let mut state = staircase_adjacent_state();
+        state.status = Status::ChoosingReward;
+        let offer = [
+            RewardCardOffer { card: StatModifierCard::MaxHp, rarity: RarityTier::Common },
+            RewardCardOffer { card: StatModifierCard::Damage, rarity: RarityTier::Common },
+            RewardCardOffer {
+                card: StatModifierCard::HitChance,
+                rarity: RarityTier::Common,
+            },
+        ];
+        state.reward_offer = Some(offer);
+        let mut rng = StdRng::seed_from_u64(0);
+        let next = step(&state, PlayerAction::PickReward(3), &mut rng);
+        assert_eq!(next.status, Status::ChoosingReward);
+        assert_eq!(next.reward_offer, Some(offer));
+        assert_eq!(next.player_hp, state.player_hp);
+    }
+
+    #[test]
+    fn move_actions_are_a_no_op_while_choosing_a_reward() {
+        let mut state = staircase_adjacent_state();
+        state.status = Status::ChoosingReward;
+        state.reward_offer = Some([
+            RewardCardOffer { card: StatModifierCard::MaxHp, rarity: RarityTier::Common },
+            RewardCardOffer { card: StatModifierCard::Damage, rarity: RarityTier::Common },
+            RewardCardOffer {
+                card: StatModifierCard::HitChance,
+                rarity: RarityTier::Common,
+            },
+        ]);
+        let mut rng = StdRng::seed_from_u64(0);
+        let next = step(&state, PlayerAction::Move(Direction::Left), &mut rng);
+        assert_eq!(next.player, state.player);
+        assert_eq!(next.status, Status::ChoosingReward);
+        assert_eq!(next.reward_offer, state.reward_offer);
+    }
+
+    #[test]
+    fn reward_state_is_absent_after_a_death_triggered_generate_level() {
+        // Simulate a run that picked rewards, then died — a fresh
+        // `generate_level` (as `Status::Died` requires for a restart) must
+        // not carry any of it forward.
+        let state = generate_level(0);
+        assert_eq!(state.player_max_hp, PLAYER_STARTING_HP);
+        assert_eq!(state.player_min_damage, PLAYER_STARTING_MIN_DAMAGE);
+        assert_eq!(state.player_max_damage, PLAYER_STARTING_MAX_DAMAGE);
+        #[allow(clippy::float_cmp)] // value is carried through unchanged, not computed
+        {
+            assert_eq!(state.player_hit_chance, PLAYER_STARTING_HIT_CHANCE);
+        }
+        assert!(state.reward_offer.is_none());
     }
 }
