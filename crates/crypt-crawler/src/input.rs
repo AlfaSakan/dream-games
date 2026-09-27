@@ -1,0 +1,181 @@
+use bevy::prelude::*;
+
+use crate::combat::{Direction, PlayerAction, step};
+use crate::components::{
+    ArmedSkill, DamageFlash, ENEMY_GLYPH_COLOR, ENEMY_HP_FG_COLOR, EnemyGlyph, EnemyHpBarFg,
+    EnemyId, FLASH_DURATION, FloatingDamageText, Level, PLAYER_GLYPH_COLOR, PLAYER_HP_FG_COLOR,
+    PlayerGlyph, PlayerHpBarFg,
+};
+use crate::dungeon::{generate_level, generate_next_level};
+use crate::game::Status;
+use crate::render::tile_translation;
+use crate::rewards::SkillCard;
+use crate::sync::spawn_floating_damage_text;
+
+fn flash(commands: &mut Commands, entity: Entity, base_color: Color) {
+    commands.entity(entity).insert(DamageFlash {
+        timer: Timer::from_seconds(FLASH_DURATION, TimerMode::Once),
+        base_color,
+    });
+}
+
+#[allow(clippy::needless_pass_by_value)] // Bevy systems require Res<T> by value, not &Res<T>
+#[allow(clippy::type_complexity)] // Bevy query filters read clearest inline here
+#[allow(clippy::too_many_arguments)] // each param is a distinct Bevy query/resource Bevy injects
+pub(crate) fn handle_input(
+    keyboard: Res<ButtonInput<KeyCode>>,
+    mut level: ResMut<Level>,
+    mut armed: ResMut<ArmedSkill>,
+    mut commands: Commands,
+    player_glyph: Query<Entity, With<PlayerGlyph>>,
+    enemy_glyph: Query<(&EnemyId, Entity), With<EnemyGlyph>>,
+    player_hp_fg: Query<Entity, With<PlayerHpBarFg>>,
+    enemy_hp_fg: Query<(&EnemyId, Entity), With<EnemyHpBarFg>>,
+    mut floating_text: Query<(
+        &mut Text2d,
+        &mut TextColor,
+        &mut Transform,
+        &mut FloatingDamageText,
+        &mut Visibility,
+    )>,
+) {
+    if level.state.status != Status::Playing {
+        armed.0 = None;
+        return;
+    }
+
+    // Q arms Ranged Attack, E arms Dash. A skill only arms if it's owned and
+    // its cooldown is ready — pressing an arm key otherwise is a no-op. Arm
+    // keys are checked (and consumed) before arrow keys so the same frame's
+    // key press can't also be read as a move.
+    for (key, skill) in [
+        (KeyCode::KeyQ, SkillCard::RangedAttack),
+        (KeyCode::KeyE, SkillCard::Dash),
+    ] {
+        if keyboard.just_pressed(key) {
+            let owned = level.state.owned_skills.iter().any(|o| o.skill == skill);
+            let ready = level
+                .state
+                .active_skill_cooldowns
+                .iter()
+                .find(|(s, _)| *s == skill)
+                .is_some_and(|(_, remaining)| *remaining == 0);
+            if owned && ready {
+                armed.0 = Some(skill);
+            }
+            return;
+        }
+    }
+
+    let direction = if keyboard.just_pressed(KeyCode::ArrowUp) {
+        Some(Direction::Up)
+    } else if keyboard.just_pressed(KeyCode::ArrowDown) {
+        Some(Direction::Down)
+    } else if keyboard.just_pressed(KeyCode::ArrowLeft) {
+        Some(Direction::Left)
+    } else if keyboard.just_pressed(KeyCode::ArrowRight) {
+        Some(Direction::Right)
+    } else {
+        None
+    };
+
+    if let Some(direction) = direction {
+        let action = match armed.0.take() {
+            Some(skill) => PlayerAction::UseSkill(skill, direction),
+            None => PlayerAction::Move(direction),
+        };
+        let next = step(&level.state, action, &mut rand::thread_rng());
+
+        // Hit feedback is driven off `next`, so damage numbers appear at the
+        // post-turn positions — including on a killing blow, where the
+        // enemy's glyph is about to be hidden.
+        if next.player_damage_taken > 0 {
+            if let Ok(entity) = player_glyph.single() {
+                flash(&mut commands, entity, PLAYER_GLYPH_COLOR);
+            }
+            if let Ok(entity) = player_hp_fg.single() {
+                flash(&mut commands, entity, PLAYER_HP_FG_COLOR);
+            }
+            spawn_floating_damage_text(
+                &mut floating_text,
+                tile_translation(next.player.x, next.player.y, &next),
+                next.player_damage_taken,
+            );
+        }
+
+        for (idx, enemy) in next.enemies.iter().enumerate() {
+            if enemy.damage_taken <= 0 {
+                continue;
+            }
+            if let Some((_, entity)) = enemy_glyph.iter().find(|(id, _)| id.0 == idx) {
+                flash(&mut commands, entity, ENEMY_GLYPH_COLOR);
+            }
+            if let Some((_, entity)) = enemy_hp_fg.iter().find(|(id, _)| id.0 == idx) {
+                flash(&mut commands, entity, ENEMY_HP_FG_COLOR);
+            }
+            spawn_floating_damage_text(
+                &mut floating_text,
+                tile_translation(enemy.position.x, enemy.position.y, &next),
+                enemy.damage_taken,
+            );
+        }
+
+        level.state = next;
+    }
+}
+
+/// Picks reward slot 1/2/3 (number keys) while `Status::ChoosingReward`.
+/// A no-op while any other status is active — `step` itself also guards this,
+/// but checking here too avoids needlessly re-cloning `GameState` every frame.
+#[allow(clippy::needless_pass_by_value)] // Bevy systems require Res<T> by value, not &Res<T>
+pub(crate) fn handle_reward_input(keyboard: Res<ButtonInput<KeyCode>>, mut level: ResMut<Level>) {
+    if level.state.status != Status::ChoosingReward {
+        return;
+    }
+
+    let slot = if keyboard.just_pressed(KeyCode::Digit1) {
+        Some(0)
+    } else if keyboard.just_pressed(KeyCode::Digit2) {
+        Some(1)
+    } else if keyboard.just_pressed(KeyCode::Digit3) {
+        Some(2)
+    } else {
+        None
+    };
+
+    if let Some(slot) = slot {
+        level.state = step(
+            &level.state,
+            PlayerAction::PickReward(slot),
+            &mut rand::thread_rng(),
+        );
+    }
+}
+
+#[allow(clippy::needless_pass_by_value)] // Bevy systems require Res<T> by value, not &Res<T>
+pub(crate) fn handle_restart_input(keyboard: Res<ButtonInput<KeyCode>>, mut level: ResMut<Level>) {
+    // Playing takes moves, not Enter; ChoosingReward takes number keys (see
+    // `handle_reward_input`) and only becomes Descended once a card is
+    // picked — the descend prompt isn't available before that.
+    if level.state.status == Status::Playing || level.state.status == Status::ChoosingReward {
+        return;
+    }
+    if !keyboard.just_pressed(KeyCode::Enter) {
+        return;
+    }
+    level.layout_generation += 1;
+    level.state = match level.state.status {
+        Status::Died => generate_level(rand::random()),
+        Status::Descended => generate_next_level(
+            rand::random(),
+            level.state.depth + 1,
+            level.state.player_hp,
+            level.state.player_max_hp,
+            level.state.player_min_damage,
+            level.state.player_max_damage,
+            level.state.player_hit_chance,
+            level.state.owned_skills.clone(),
+        ),
+        Status::Playing | Status::ChoosingReward => unreachable!("guarded above"),
+    };
+}
