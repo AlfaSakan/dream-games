@@ -1,8 +1,8 @@
+use std::collections::VecDeque;
+
 use rand::Rng;
 
-use crate::game::{
-    Enemy, GameState, HIT_CHANCE, MAX_DAMAGE, MIN_DAMAGE, Position, Status, reset_flash_fields,
-};
+use crate::game::{Enemy, GameState, HIT_CHANCE, Position, Status, reset_flash_fields};
 use crate::rewards::{
     DASH_COOLDOWN, DASH_DISTANCE, LIFESTEAL_MAGNITUDE, OwnedSkill, RANGED_ATTACK_COOLDOWN,
     RANGED_ATTACK_RANGE, RarityTier, SkillCard, THORNS_MAGNITUDE, apply_reward_pick,
@@ -35,6 +35,16 @@ pub enum Direction {
 }
 
 impl Direction {
+    /// Every direction, in the order pathfinding and line-scans iterate them.
+    /// x-axis first preserves the old `step_toward`'s tie-break toward x, so a
+    /// chase down a wide-open room looks the same as it always did.
+    pub(crate) const ALL: [Direction; 4] = [
+        Direction::Right,
+        Direction::Left,
+        Direction::Up,
+        Direction::Down,
+    ];
+
     pub(crate) fn delta(self) -> (i32, i32) {
         match self {
             Direction::Up => (0, 1),
@@ -45,9 +55,20 @@ impl Direction {
     }
 }
 
-/// Rolls a hit-chance check, then a damage-range roll on hit, applying
-/// damage to `target_hp`. Applies no damage on a miss. Returns the damage
-/// dealt — 0 on a miss.
+/// Rolls a hit-chance check, then a damage-range roll on hit. Returns the
+/// damage rolled — 0 on a miss — without applying it anywhere, so callers can
+/// mitigate it first (see `damage_enemy`).
+fn roll_attack(min_damage: i32, max_damage: i32, hit_chance: f64, rng: &mut impl Rng) -> i32 {
+    if rng.gen_bool(hit_chance) {
+        rng.gen_range(min_damage..=max_damage)
+    } else {
+        0
+    }
+}
+
+/// Rolls an attack (see `roll_attack`) and applies it to `target_hp`. Only
+/// used against the player — every hit an *enemy* takes goes through
+/// `damage_enemy` instead, so archetype damage reduction can never be skipped.
 fn resolve_attack(
     target_hp: &mut i32,
     min_damage: i32,
@@ -55,13 +76,21 @@ fn resolve_attack(
     hit_chance: f64,
     rng: &mut impl Rng,
 ) -> i32 {
-    if rng.gen_bool(hit_chance) {
-        let damage = rng.gen_range(min_damage..=max_damage);
-        *target_hp -= damage;
-        damage
-    } else {
-        0
-    }
+    let damage = roll_attack(min_damage, max_damage, hit_chance, rng);
+    *target_hp -= damage;
+    damage
+}
+
+/// The single funnel through which an enemy's `hp` is ever reduced by an
+/// attack: applies `EnemyArchetype::damage_reduction` (Warlord's 30%, 0% for
+/// everyone else) and returns the damage that actually landed. Every incoming
+/// hit routes through here — the player's melee bump, their Ranged Attack, and
+/// a Thorns reflect — so "flat reduction on all incoming hits" can't be
+/// silently bypassed by a future fourth damage source.
+fn damage_enemy(enemy: &mut Enemy, rolled_damage: i32) -> i32 {
+    let mitigated = rolled_damage - scale_damage(rolled_damage, enemy.archetype.damage_reduction());
+    enemy.hp -= mitigated;
+    mitigated
 }
 
 /// Resolves the player's attack against `enemy` using the player's own
@@ -76,13 +105,13 @@ fn apply_player_attack_on_enemy(
     player_healed: &mut i32,
     rng: &mut impl Rng,
 ) {
-    enemy.damage_taken = resolve_attack(
-        &mut enemy.hp,
+    let rolled = roll_attack(
         state.player_min_damage,
         state.player_max_damage,
         state.player_hit_chance,
         rng,
     );
+    enemy.damage_taken = damage_enemy(enemy, rolled);
     if let Some(rarity) = owned_skill_rarity(&state.owned_skills, SkillCard::Lifesteal) {
         let healed = scale_damage(enemy.damage_taken, LIFESTEAL_MAGNITUDE[rarity.index()]);
         let before = *player_hp;
@@ -105,25 +134,100 @@ fn scale_damage(damage: i32, percentage: f64) -> i32 {
     (f64::from(damage) * percentage).round() as i32
 }
 
-/// Moves one tile from `from` toward `to`, along whichever axis has the
-/// greater remaining distance (ties broken toward the x axis). Never moves
-/// diagonally, matching the player's own orthogonal movement.
-fn step_toward(from: Position, to: Position) -> Position {
-    let dx = to.x - from.x;
-    let dy = to.y - from.y;
-    if dx.abs() >= dy.abs() && dx != 0 {
-        Position {
-            x: from.x + dx.signum(),
-            y: from.y,
-        }
-    } else if dy != 0 {
-        Position {
-            x: from.x,
-            y: from.y + dy.signum(),
-        }
-    } else {
-        from
+/// The first tile of a shortest orthogonal path from `from` to `to` over
+/// walkable terrain, or `None` when no such path exists (or `from == to`).
+///
+/// This replaced a greedy one-axis `step_toward`, which proposed exactly one
+/// tile per turn and gave up if it was blocked — so an enemy wedged into a
+/// wall corner, or nose-to-nose with another enemy, froze forever instead of
+/// going around. BFS always finds a way around terrain if one exists.
+///
+/// Only terrain blocks the search: other enemies are ignored here, because
+/// they move every turn and a shared corridor would otherwise read as a dead
+/// end. The caller re-checks occupancy before committing to the step, so two
+/// enemies still never stack (see `resolve_enemy_phase_and_end_of_turn`).
+///
+/// Recomputed from scratch every turn, deliberately: this runs once per
+/// keypress over a grid of ~1.3k tiles, so caching would only add a staleness
+/// bug surface.
+fn bfs_step_toward(state: &GameState, from: Position, to: Position) -> Option<Position> {
+    if from == to {
+        return None;
     }
+
+    #[allow(clippy::cast_sign_loss)] // grid positions are bounds-checked before indexing
+    let index_of = |pos: Position| (pos.y * state.width + pos.x) as usize;
+
+    // Flooding outward from the *target* rather than the enemy means the
+    // distances are already "steps remaining to the player", so the next step
+    // is just the neighbour one closer — no path to reconstruct.
+    let mut steps_to_target = vec![u32::MAX; state.tiles.len()];
+    steps_to_target[index_of(to)] = 0;
+    let mut queue = VecDeque::from([to]);
+    let mut reached_from = false;
+
+    while let Some(pos) = queue.pop_front() {
+        if pos == from {
+            reached_from = true;
+            break;
+        }
+        let distance = steps_to_target[index_of(pos)];
+        for direction in Direction::ALL {
+            let (dx, dy) = direction.delta();
+            let neighbour = Position {
+                x: pos.x + dx,
+                y: pos.y + dy,
+            };
+            if !state.is_walkable(neighbour) {
+                continue;
+            }
+            let idx = index_of(neighbour);
+            if steps_to_target[idx] == u32::MAX {
+                steps_to_target[idx] = distance + 1;
+                queue.push_back(neighbour);
+            }
+        }
+    }
+
+    if !reached_from {
+        return None;
+    }
+
+    // A neighbour exactly one step closer to the target is on a shortest path.
+    // BFS layering guarantees every such tile was finalized before `from` was
+    // popped, so the search can stop at `from` rather than flooding the grid.
+    let distance = steps_to_target[index_of(from)];
+    let shortest_steps: Vec<Position> = Direction::ALL
+        .into_iter()
+        .filter_map(|direction| {
+            let (dx, dy) = direction.delta();
+            let neighbour = Position {
+                x: from.x + dx,
+                y: from.y + dy,
+            };
+            (state.is_walkable(neighbour)
+                && steps_to_target[index_of(neighbour)].saturating_add(1) == distance)
+                .then_some(neighbour)
+        })
+        .collect();
+
+    // Several tiles can be equally close; prefer one no living enemy is
+    // standing on, so two enemies converging across open ground peel apart
+    // instead of the later-indexed one stalling behind the earlier one every
+    // turn. Falls back to the first shortest step when they're all occupied
+    // (a single-file corridor, where there genuinely is no way around) — the
+    // caller's occupancy check then leaves that enemy in place, as before.
+    let is_occupied = |tile: Position| {
+        state
+            .enemies
+            .iter()
+            .any(|enemy| enemy.hp > 0 && enemy.position == tile)
+    };
+    shortest_steps
+        .iter()
+        .copied()
+        .find(|step| !is_occupied(*step))
+        .or_else(|| shortest_steps.first().copied())
 }
 
 /// Dispatches one player action against the current `status`: a `Move`
@@ -189,7 +293,13 @@ fn resolve_turn(state: &GameState, direction: Direction, rng: &mut impl Rng) -> 
         .iter_mut()
         .find(|enemy| enemy.hp > 0 && enemy.position == candidate)
     {
-        apply_player_attack_on_enemy(state, enemy, &mut next.player_hp, &mut next.player_healed, rng);
+        apply_player_attack_on_enemy(
+            state,
+            enemy,
+            &mut next.player_hp,
+            &mut next.player_healed,
+            rng,
+        );
     } else if state.is_walkable(candidate) {
         next.player = candidate;
     }
@@ -285,7 +395,13 @@ fn apply_ranged_attack(
             .iter_mut()
             .find(|enemy| enemy.hp > 0 && enemy.position == pos)
         {
-            apply_player_attack_on_enemy(state, enemy, &mut next.player_hp, &mut next.player_healed, rng);
+            apply_player_attack_on_enemy(
+                state,
+                enemy,
+                &mut next.player_hp,
+                &mut next.player_healed,
+                rng,
+            );
             next.ranged_attack_target = Some(pos);
             return;
         }
@@ -340,32 +456,110 @@ fn apply_dash(next: &mut GameState, direction: Direction, rarity: RarityTier) {
     next.dash_trail = Some((from, pos));
 }
 
+/// Decrements every enemy's ranged-attack cooldown by 1, floored at 0. Called
+/// once at the top of the enemy phase — i.e. once per resolved turn, exactly
+/// like `tick_active_skill_cooldowns` does for the player — and before any
+/// enemy acts, so an enemy that fires this turn still waits its full cooldown.
+fn tick_enemy_ranged_cooldowns(next: &mut GameState) {
+    for enemy in &mut next.enemies {
+        enemy.ranged_cooldown = enemy.ranged_cooldown.saturating_sub(1);
+    }
+}
+
+/// Fires the enemy at `index`'s ranged attack at the player, if it has one,
+/// it's off cooldown, and the player is cardinally aligned within range with
+/// a clear line. Returns whether it fired — a shot replaces that enemy's move
+/// for the turn.
+///
+/// The scan mirrors the player's `apply_ranged_attack`: one tile at a time in
+/// a cardinal direction, stopping at the first wall or grid edge. It also
+/// stops on another living enemy, so an ally standing in the way blocks the
+/// shot rather than the Stalker shooting through (or into) it — there is no
+/// friendly fire.
+fn try_enemy_ranged_attack(next: &mut GameState, index: usize, rng: &mut impl Rng) -> bool {
+    let enemy = next.enemies[index];
+    let Some((range, cooldown)) = enemy.archetype.ranged_attack() else {
+        return false;
+    };
+    if enemy.ranged_cooldown > 0 {
+        return false;
+    }
+
+    let has_line_to_player = Direction::ALL.into_iter().any(|direction| {
+        let (dx, dy) = direction.delta();
+        let mut pos = enemy.position;
+        for _ in 0..range {
+            pos = Position {
+                x: pos.x + dx,
+                y: pos.y + dy,
+            };
+            if !next.is_walkable(pos) {
+                return false;
+            }
+            if pos == next.player {
+                return true;
+            }
+            if next
+                .enemies
+                .iter()
+                .any(|other| other.hp > 0 && other.position == pos)
+            {
+                return false;
+            }
+        }
+        false
+    });
+    if !has_line_to_player {
+        return false;
+    }
+
+    let (min_damage, max_damage) = enemy.archetype.damage_range();
+    let damage = resolve_attack(&mut next.player_hp, min_damage, max_damage, HIT_CHANCE, rng);
+    next.player_damage_taken += damage;
+    next.enemies[index].ranged_cooldown = cooldown;
+    // Deliberately no Thorns reflect: Thorns is a counter-attack against
+    // whatever is in melee range, and a shot from four tiles away isn't that.
+    true
+}
+
 /// Runs the enemy phase and end-of-turn checks shared by every turn
 /// regardless of which `PlayerAction` resolved it: each living enemy either
-/// bump-attacks the player or takes one step toward them, in vector order
-/// (an enemy won't step onto a tile another living enemy already occupies
-/// this turn, checked against the in-progress `next.enemies`, not the
-/// pre-turn snapshot); then checks death (`Status::Died`) and staircase
-/// arrival (`Status::ChoosingReward` + a fresh `reward_offer`), with death
-/// taking precedence over a same-turn staircase arrival.
+/// fires a ranged attack (archetypes that have one — see
+/// `try_enemy_ranged_attack`), bump-attacks the player, or takes one step
+/// along the BFS path toward them, in vector order (an enemy won't step onto a
+/// tile another living enemy already occupies this turn, checked against the
+/// in-progress `next.enemies`, not the pre-turn snapshot — so earlier-indexed
+/// enemies get de facto priority); then checks death (`Status::Died`) and
+/// staircase arrival (`Status::ChoosingReward` + a fresh `reward_offer`), with
+/// death taking precedence over a same-turn staircase arrival.
 fn resolve_enemy_phase_and_end_of_turn(
     state: &GameState,
     next: &mut GameState,
     rng: &mut impl Rng,
 ) {
+    tick_enemy_ranged_cooldowns(next);
+
     for i in 0..next.enemies.len() {
         if next.enemies[i].hp <= 0 {
             continue;
         }
+        if try_enemy_ranged_attack(next, i, rng) {
+            continue;
+        }
         let from = next.enemies[i].position;
-        let enemy_move = step_toward(from, next.player);
+        // No path to the player at all (sealed off by terrain) means no move
+        // this turn — the same outcome as a blocked step.
+        let Some(enemy_move) = bfs_step_toward(next, from, next.player) else {
+            continue;
+        };
         if enemy_move == next.player {
+            let (min_damage, max_damage) = next.enemies[i].archetype.damage_range();
             let damage =
-                resolve_attack(&mut next.player_hp, MIN_DAMAGE, MAX_DAMAGE, HIT_CHANCE, rng);
+                resolve_attack(&mut next.player_hp, min_damage, max_damage, HIT_CHANCE, rng);
             next.player_damage_taken += damage;
             if let Some(rarity) = owned_skill_rarity(&state.owned_skills, SkillCard::Thorns) {
-                let reflected = scale_damage(damage, THORNS_MAGNITUDE[rarity.index()]);
-                next.enemies[i].hp -= reflected;
+                let rolled = scale_damage(damage, THORNS_MAGNITUDE[rarity.index()]);
+                let reflected = damage_enemy(&mut next.enemies[i], rolled);
                 // Accumulates rather than overwrites: this enemy may already
                 // carry damage_taken from the player's own bump-attack
                 // earlier this same turn.

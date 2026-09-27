@@ -3,7 +3,7 @@ use rand::SeedableRng;
 use rand::rngs::StdRng;
 
 use crate::game::{
-    ENEMY_CAP, ENEMY_STARTING_HP, Enemy, GRID_HEIGHT, GRID_WIDTH, GameState,
+    ENEMY_CAP, Enemy, EnemyArchetype, GRID_HEIGHT, GRID_WIDTH, GameState,
     PLAYER_STARTING_HIT_CHANCE, PLAYER_STARTING_HP, PLAYER_STARTING_MAX_DAMAGE,
     PLAYER_STARTING_MIN_DAMAGE, Position, STARTING_DEPTH, Status, Tile,
 };
@@ -26,11 +26,45 @@ fn enemy_count_for_depth(depth: u32) -> usize {
     (1 + (depth.saturating_sub(1) / 2) as usize).min(ENEMY_CAP)
 }
 
-/// Max HP for enemies placed at a given depth. Reproduces
-/// `ENEMY_STARTING_HP` at `STARTING_DEPTH`.
+/// Max HP for an enemy of `archetype` placed at a given depth: the
+/// archetype's own baseline plus the same per-depth ramp every enemy used to
+/// get. A `Crawler` at `STARTING_DEPTH` still reproduces `ENEMY_STARTING_HP`.
 #[allow(clippy::cast_possible_wrap)] // depth is a small counter, far below i32::MAX
-fn enemy_max_hp_for_depth(depth: u32) -> i32 {
-    ENEMY_STARTING_HP + (depth.saturating_sub(1) as i32) * ENEMY_HP_PER_DEPTH
+fn enemy_max_hp_for_depth(archetype: EnemyArchetype, depth: u32) -> i32 {
+    archetype.base_max_hp() + (depth.saturating_sub(1) as i32) * ENEMY_HP_PER_DEPTH
+}
+
+/// The archetypes that can appear at `depth`, shallow-to-deep. Never empty:
+/// `Skulker` and `Crawler` unlock at `STARTING_DEPTH`.
+fn unlocked_archetypes(depth: u32) -> Vec<EnemyArchetype> {
+    EnemyArchetype::ALL
+        .into_iter()
+        .filter(|archetype| depth >= archetype.unlock_depth())
+        .collect()
+}
+
+/// Picks one archetype for a spawn slot at `depth`, weighted by how recently
+/// each unlocked one became available: the n-th shallowest unlocked archetype
+/// gets weight n, so the newest unlock is always the most likely and the
+/// weakest the least, while nothing is ever fully excluded. Deliberately the
+/// simplest curve that satisfies "shallow favours Skulker/Crawler, deep
+/// favours Brute/Warlord" — a sharper bias would turn each unlock depth into a
+/// cliff where the previous tier vanishes.
+#[allow(clippy::cast_possible_truncation)] // at most EnemyArchetype::ALL.len() (5) entries
+fn pick_archetype(depth: u32, rng: &mut impl Rng) -> EnemyArchetype {
+    let unlocked = unlocked_archetypes(depth);
+    let total_weight: u32 = (1..=unlocked.len() as u32).sum();
+    let mut roll = rng.gen_range(0..total_weight);
+    for (i, archetype) in unlocked.iter().enumerate() {
+        let weight = i as u32 + 1;
+        if roll < weight {
+            return *archetype;
+        }
+        roll -= weight;
+    }
+    // Unreachable: the weights sum to exactly `total_weight`, which bounds the
+    // roll — but falling back to the deepest unlock beats an outright panic.
+    *unlocked.last().expect("at least one archetype is unlocked")
 }
 
 /// A rectangular room, in grid coordinates. Only used while generating a
@@ -199,7 +233,6 @@ fn generate_dungeon(
     // the staircase, and each other, falling back to a grid scan for the
     // pathological case where too few room centers are usable.
     let enemy_count = enemy_count_for_depth(depth);
-    let enemy_max_hp = enemy_max_hp_for_depth(depth);
     let mut enemy_positions: Vec<Position> = Vec::with_capacity(enemy_count);
     for room in &rooms {
         if enemy_positions.len() >= enemy_count {
@@ -219,11 +252,17 @@ fn generate_dungeon(
     }
     let enemies = enemy_positions
         .into_iter()
-        .map(|position| Enemy {
-            position,
-            hp: enemy_max_hp,
-            max_hp: enemy_max_hp,
-            damage_taken: 0,
+        .map(|position| {
+            let archetype = pick_archetype(depth, &mut rng);
+            let max_hp = enemy_max_hp_for_depth(archetype, depth);
+            Enemy {
+                position,
+                hp: max_hp,
+                max_hp,
+                damage_taken: 0,
+                archetype,
+                ranged_cooldown: 0,
+            }
         })
         .collect();
 
@@ -435,7 +474,10 @@ mod tests {
     fn generate_level_places_exactly_one_enemy_at_depth_one() {
         let state = generate_level(0);
         assert_eq!(state.enemies.len(), 1);
-        assert_eq!(state.enemies[0].max_hp, ENEMY_STARTING_HP);
+        assert_eq!(
+            state.enemies[0].max_hp,
+            state.enemies[0].archetype.base_max_hp()
+        );
     }
 
     #[test]
@@ -512,7 +554,6 @@ mod tests {
     #[test]
     fn enemy_hp_scales_with_depth() {
         for depth in [1u32, 2, 3, 5, 10] {
-            let expected = enemy_max_hp_for_depth(depth);
             for seed in 0..20u64 {
                 let state = generate_next_level(
                     seed,
@@ -525,11 +566,109 @@ mod tests {
                     Vec::new(),
                 );
                 for enemy in &state.enemies {
+                    let expected = enemy_max_hp_for_depth(enemy.archetype, depth);
                     assert_eq!(enemy.max_hp, expected);
                     assert_eq!(enemy.hp, expected);
+                    assert!(
+                        expected > enemy.archetype.base_max_hp() || depth == STARTING_DEPTH,
+                        "depth should add HP on top of the archetype baseline"
+                    );
                 }
             }
         }
+    }
+
+    #[test]
+    fn archetypes_unlock_only_at_or_below_their_unlock_depth() {
+        for depth in 1..=25u32 {
+            let unlocked = unlocked_archetypes(depth);
+            assert!(!unlocked.is_empty(), "depth {depth} unlocked nothing");
+            for archetype in EnemyArchetype::ALL {
+                assert_eq!(
+                    unlocked.contains(&archetype),
+                    depth >= archetype.unlock_depth(),
+                    "depth {depth} disagrees about {archetype:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn generated_levels_never_spawn_an_archetype_locked_at_that_depth() {
+        for depth in 1..=20u32 {
+            for seed in 0..60u64 {
+                let state = generate_next_level(
+                    seed,
+                    depth,
+                    PLAYER_STARTING_HP,
+                    PLAYER_STARTING_HP,
+                    PLAYER_STARTING_MIN_DAMAGE,
+                    PLAYER_STARTING_MAX_DAMAGE,
+                    PLAYER_STARTING_HIT_CHANCE,
+                    Vec::new(),
+                );
+                assert!(state.enemies.len() <= ENEMY_CAP);
+                for enemy in &state.enemies {
+                    assert!(
+                        depth >= enemy.archetype.unlock_depth(),
+                        "depth {depth} seed {seed} spawned a {:?}, unlocked only at depth {}",
+                        enemy.archetype,
+                        enemy.archetype.unlock_depth()
+                    );
+                }
+            }
+        }
+    }
+
+    /// Depth 1 can only ever roll the two shallowest archetypes, and the
+    /// weighting must favour the deeper of them.
+    #[test]
+    fn shallow_depths_favour_crawlers_over_skulkers() {
+        let (mut skulkers, mut crawlers) = (0, 0);
+        for seed in 0..400u64 {
+            for enemy in &generate_level(seed).enemies {
+                match enemy.archetype {
+                    EnemyArchetype::Skulker => skulkers += 1,
+                    EnemyArchetype::Crawler => crawlers += 1,
+                    other => panic!("depth 1 spawned a {other:?}"),
+                }
+            }
+        }
+        assert!(skulkers > 0, "Skulkers should still appear at depth 1");
+        assert!(
+            crawlers > skulkers,
+            "depth 1 should favour Crawlers ({crawlers}) over Skulkers ({skulkers})"
+        );
+    }
+
+    /// Once everything is unlocked, the weighting should tip the other way.
+    #[test]
+    fn deep_depths_favour_warlords_over_skulkers() {
+        let (mut skulkers, mut warlords) = (0, 0);
+        for seed in 0..400u64 {
+            let state = generate_next_level(
+                seed,
+                20,
+                PLAYER_STARTING_HP,
+                PLAYER_STARTING_HP,
+                PLAYER_STARTING_MIN_DAMAGE,
+                PLAYER_STARTING_MAX_DAMAGE,
+                PLAYER_STARTING_HIT_CHANCE,
+                Vec::new(),
+            );
+            for enemy in &state.enemies {
+                match enemy.archetype {
+                    EnemyArchetype::Skulker => skulkers += 1,
+                    EnemyArchetype::Warlord => warlords += 1,
+                    _ => {}
+                }
+            }
+        }
+        assert!(skulkers > 0, "weak archetypes should never vanish outright");
+        assert!(
+            warlords > skulkers,
+            "depth 20 should favour Warlords ({warlords}) over Skulkers ({skulkers})"
+        );
     }
 
     #[test]

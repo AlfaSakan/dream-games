@@ -49,17 +49,22 @@ pub(crate) fn sync_player_glyph(
         tile_translation(level.state.player.x, level.state.player.y, &level.state);
 }
 
+/// Mirrors each pool slot's position, visibility, *and* glyph character: which
+/// archetype occupies a slot changes whenever a new level is generated, so the
+/// glyph is re-read here alongside the position rather than being fixed at
+/// spawn time.
 #[allow(clippy::needless_pass_by_value)] // Bevy systems require Res<T> by value, not &Res<T>
 pub(crate) fn sync_enemy_glyph(
     level: Res<Level>,
-    mut query: Query<(&EnemyId, &mut Transform, &mut Visibility), With<EnemyGlyph>>,
+    mut query: Query<(&EnemyId, &mut Text2d, &mut Transform, &mut Visibility), With<EnemyGlyph>>,
 ) {
     if !level.is_changed() {
         return;
     }
-    for (id, mut transform, mut visibility) in &mut query {
+    for (id, mut text, mut transform, mut visibility) in &mut query {
         match level.state.enemies.get(id.0) {
             Some(enemy) if enemy.hp > 0 => {
+                text.0 = enemy.archetype.glyph().to_string();
                 transform.translation =
                     tile_translation(enemy.position.x, enemy.position.y, &level.state);
                 *visibility = Visibility::Visible;

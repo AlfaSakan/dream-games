@@ -12,7 +12,7 @@ use crate::components::{
     REWARD_CARD_PANEL_WIDTH, RestartScreenGlyph, RewardCardGlyph, RewardCardPanelBorder,
     RewardCardPanelFill, SKILL_FX_CAP, SkillEffectFx, TILE_SIZE, TileGlyph,
 };
-use crate::game::{ENEMY_CAP, GRID_HEIGHT, GRID_WIDTH, STARTING_DEPTH};
+use crate::game::{ENEMY_CAP, EnemyArchetype, GRID_HEIGHT, GRID_WIDTH, STARTING_DEPTH};
 use crate::render::{hp_bar_translation, tile_glyph_and_color, tile_translation};
 use crate::rewards::SkillCard;
 
@@ -90,16 +90,23 @@ pub(crate) fn spawn_level(mut commands: Commands, level: Res<Level>) {
     ));
 
     for i in 0..ENEMY_CAP {
-        let (translation, visibility) = match state.enemies.get(i) {
+        let (glyph, translation, visibility) = match state.enemies.get(i) {
             Some(enemy) => (
+                enemy.archetype.glyph(),
                 tile_translation(enemy.position.x, enemy.position.y, state),
                 Visibility::Visible,
             ),
-            None => (Vec3::ZERO, Visibility::Hidden),
+            // Unused slot: the glyph is whatever `sync_enemy_glyph` writes the
+            // first time this slot is occupied, so the placeholder is arbitrary.
+            None => (
+                EnemyArchetype::Crawler.glyph(),
+                Vec3::ZERO,
+                Visibility::Hidden,
+            ),
         };
 
         commands.spawn((
-            Text2d::new("e"),
+            Text2d::new(glyph),
             TextFont {
                 font_size: TILE_SIZE,
                 ..default()
@@ -160,8 +167,7 @@ fn spawn_hp_bar(
 #[allow(clippy::cast_precision_loss)] // grid coords are tile counts, far below f32's 24-bit mantissa
 pub(crate) fn spawn_hud(mut commands: Commands) {
     let panel_translation = Vec3::new(
-        -(GRID_WIDTH as f32) * TILE_SIZE / 2.0 + DEPTH_HUD_PANEL_WIDTH / 2.0
-            - PANEL_BORDER_INSET,
+        -(GRID_WIDTH as f32) * TILE_SIZE / 2.0 + DEPTH_HUD_PANEL_WIDTH / 2.0 - PANEL_BORDER_INSET,
         (GRID_HEIGHT as f32) * TILE_SIZE / 2.0 + TILE_SIZE + TILE_SIZE * 0.3,
         9.0,
     );

@@ -42,3 +42,7 @@ _Avoid_: buff card, upgrade
 **Skill Card**:
 A Reward Card that grants a new Active Skill (must be manually invoked; has a cooldown) or Passive Skill (triggers automatically on a condition, e.g. taking or dealing damage). Unique per run — once owned, a Skill Card is excluded from future offers rather than stacking.
 _Avoid_: ability card, perk card
+
+**Enemy Archetype**:
+A category of enemy distinguished by stats (HP, damage), glyph, name, and the dungeon depth at which it starts appearing. Named "Archetype" rather than "Type" because some Enemy Archetypes also diverge in combat behavior (e.g. a ranged attack, or damage reduction), not just stats — the movement algorithm (pathfinding chase) is shared by all of them.
+_Avoid_: enemy type, enemy species, monster

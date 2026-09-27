@@ -1,8 +1,9 @@
 use super::*;
 use crate::dungeon::generate_level;
 use crate::game::{
-    ENEMY_STARTING_HP, PLAYER_STARTING_HIT_CHANCE, PLAYER_STARTING_HP, PLAYER_STARTING_MAX_DAMAGE,
-    PLAYER_STARTING_MIN_DAMAGE, Tile,
+    ENEMY_STARTING_HP, EnemyArchetype, MAX_DAMAGE, MIN_DAMAGE, PLAYER_STARTING_HIT_CHANCE,
+    PLAYER_STARTING_HP, PLAYER_STARTING_MAX_DAMAGE, PLAYER_STARTING_MIN_DAMAGE,
+    STALKER_RANGED_COOLDOWN, STALKER_RANGED_RANGE, Tile, WARLORD_DAMAGE_REDUCTION,
 };
 use crate::rewards::{
     OwnedSkill, RarityTier, RewardCardOffer, RewardCardTemplate, SkillCard, StatModifierCard,
@@ -29,9 +30,95 @@ fn corridor_state() -> GameState {
             hp: ENEMY_STARTING_HP,
             max_hp: ENEMY_STARTING_HP,
             damage_taken: 0,
+            archetype: EnemyArchetype::Crawler,
+            ranged_cooldown: 0,
         }],
         player_damage_taken: 0,
         staircase: Position { x: 4, y: 0 },
+        status: Status::Playing,
+        reward_offer: None,
+        depth: 1,
+        owned_skills: Vec::new(),
+        active_skill_cooldowns: Vec::new(),
+        ranged_attack_target: None,
+        dash_trail: None,
+        player_healed: 0,
+        thorns_triggered: Vec::new(),
+    }
+}
+
+/// Builds a hand-drawn `GameState` from an ASCII map, `rows[0]` being y = 0 so
+/// the map reads bottom-up, matching `Direction::Up`'s +y. `#` is a wall, `.`
+/// floor, `>` the staircase, `@` the player, and any `EnemyArchetype::glyph`
+/// character an enemy of that archetype at its `base_max_hp`. With no `>` in
+/// the map the staircase sits off-grid, so the player can never reach it and
+/// the run stays `Playing` — which is what the pathfinding and archetype
+/// tests want. Used where the exact geometry matters and `corridor_state`
+/// can't express it.
+#[allow(
+    clippy::cast_possible_truncation,
+    clippy::cast_possible_wrap,
+    clippy::cast_sign_loss
+)] // hand-written maps are a handful of tiles across
+fn grid_state(rows: &[&str]) -> GameState {
+    let height = rows.len() as i32;
+    let width = rows[0].len() as i32;
+    let mut tiles = Vec::with_capacity((width * height) as usize);
+    let mut player = None;
+    let mut staircase = Position { x: -1, y: -1 };
+    let mut enemies = Vec::new();
+
+    for (y, row) in rows.iter().enumerate() {
+        assert_eq!(
+            row.len() as i32,
+            width,
+            "every map row must be equal length"
+        );
+        for (x, glyph) in row.chars().enumerate() {
+            let position = Position {
+                x: x as i32,
+                y: y as i32,
+            };
+            tiles.push(match glyph {
+                '#' => Tile::Wall,
+                '>' => Tile::Staircase,
+                _ => Tile::Floor,
+            });
+            match glyph {
+                '#' | '.' => {}
+                '>' => staircase = position,
+                '@' => player = Some(position),
+                _ => {
+                    let archetype = EnemyArchetype::ALL
+                        .into_iter()
+                        .find(|archetype| archetype.glyph() == glyph.to_string())
+                        .unwrap_or_else(|| panic!("unknown map character {glyph:?}"));
+                    enemies.push(Enemy {
+                        position,
+                        hp: archetype.base_max_hp(),
+                        max_hp: archetype.base_max_hp(),
+                        damage_taken: 0,
+                        archetype,
+                        ranged_cooldown: 0,
+                    });
+                }
+            }
+        }
+    }
+
+    GameState {
+        width,
+        height,
+        tiles,
+        player: player.expect("map must contain a player '@'"),
+        player_hp: PLAYER_STARTING_HP,
+        player_max_hp: PLAYER_STARTING_HP,
+        player_min_damage: PLAYER_STARTING_MIN_DAMAGE,
+        player_max_damage: PLAYER_STARTING_MAX_DAMAGE,
+        player_hit_chance: PLAYER_STARTING_HIT_CHANCE,
+        enemies,
+        player_damage_taken: 0,
+        staircase,
         status: Status::Playing,
         reward_offer: None,
         depth: 1,
@@ -88,6 +175,8 @@ fn step_blocks_movement_into_a_wall() {
             hp: 0,
             max_hp: ENEMY_STARTING_HP,
             damage_taken: 0,
+            archetype: EnemyArchetype::Crawler,
+            ranged_cooldown: 0,
         }],
         player_damage_taken: 0,
         staircase: Position { x: 1, y: 1 },
@@ -125,6 +214,8 @@ fn step_blocks_movement_out_of_bounds() {
             hp: 0,
             max_hp: ENEMY_STARTING_HP,
             damage_taken: 0,
+            archetype: EnemyArchetype::Crawler,
+            ranged_cooldown: 0,
         }],
         player_damage_taken: 0,
         staircase: Position { x: 0, y: 0 },
@@ -286,22 +377,91 @@ fn step_reports_no_damage_once_the_run_has_ended() {
 }
 
 #[test]
-fn step_toward_moves_along_the_axis_with_greater_distance() {
-    let from = Position { x: 0, y: 0 };
+fn bfs_step_toward_prefers_the_x_axis_among_equally_short_paths() {
+    // Open 4x3 room: the enemy is 3 tiles left and 2 down from the player, so
+    // a horizontal and a vertical first step are equally short. x wins,
+    // matching the tie-break the old greedy chase had.
+    let state = grid_state(&["e...", "....", "...@"]);
     assert_eq!(
-        step_toward(from, Position { x: 5, y: 1 }),
-        Position { x: 1, y: 0 }
-    );
-    assert_eq!(
-        step_toward(from, Position { x: 1, y: 5 }),
-        Position { x: 0, y: 1 }
+        bfs_step_toward(&state, state.enemies[0].position, state.player),
+        Some(Position { x: 1, y: 0 })
     );
 }
 
 #[test]
-fn step_toward_stands_still_when_already_at_the_target() {
-    let pos = Position { x: 2, y: 2 };
-    assert_eq!(step_toward(pos, pos), pos);
+fn bfs_step_toward_stands_still_when_already_on_the_target() {
+    let state = grid_state(&["@"]);
+    assert_eq!(bfs_step_toward(&state, state.player, state.player), None);
+}
+
+#[test]
+fn bfs_step_toward_finds_no_path_when_the_player_is_walled_off() {
+    let state = grid_state(&["e#@"]);
+    assert_eq!(
+        bfs_step_toward(&state, state.enemies[0].position, state.player),
+        None
+    );
+}
+
+#[test]
+fn enemy_walled_off_from_the_player_stays_put() {
+    let state = grid_state(&["e#@"]);
+    let mut rng = StdRng::seed_from_u64(0);
+    // Right is out of bounds for the player, so nothing moves but the enemy.
+    let next = step(&state, PlayerAction::Move(Direction::Right), &mut rng);
+    assert_eq!(next.enemies[0].position, state.enemies[0].position);
+    assert_eq!(next.player_hp, state.player_hp);
+}
+
+#[test]
+fn enemy_blocked_by_a_wall_paths_around_it_instead_of_freezing() {
+    // The old greedy `step_toward` proposed exactly one tile — the one along
+    // the larger axis delta — and simply didn't move if it was blocked. Here
+    // that tile is the wall at (2, 1), so the enemy froze forever. BFS routes
+    // it through the open row at y = 0 instead.
+    let state = grid_state(&[".....", "#e#@#", "#####"]);
+    let mut rng = StdRng::seed_from_u64(0);
+    // Left is a wall for the player, so it stays at (3, 1) all turn.
+    let next = step(&state, PlayerAction::Move(Direction::Left), &mut rng);
+    assert_eq!(next.player, state.player);
+    assert_eq!(next.enemies[0].position, Position { x: 1, y: 0 });
+}
+
+#[test]
+fn enemy_pathing_around_a_wall_eventually_reaches_the_player() {
+    let mut state = grid_state(&[".....", "#e#@#", "#####"]);
+    // Enough HP that the enemy's own bump-attacks can't end the run first.
+    state.player_hp = 1000;
+    state.player_max_hp = 1000;
+    for turn in 0..6 {
+        let mut rng = StdRng::seed_from_u64(turn);
+        state = step(&state, PlayerAction::Move(Direction::Left), &mut rng);
+    }
+    let enemy = state.enemies[0].position;
+    let manhattan = (enemy.x - state.player.x).abs() + (enemy.y - state.player.y).abs();
+    assert_eq!(
+        manhattan, 1,
+        "enemy should have walked around the wall and closed to melee range"
+    );
+}
+
+#[test]
+fn enemy_blocked_by_another_enemy_takes_an_equally_short_detour() {
+    // Both enemies chase from the left along an open 2-row room. The old
+    // greedy chase gave enemy 0 the tile enemy 1 was already standing on and
+    // then refused the move, freezing it; an equally-short step through the
+    // other row keeps it advancing.
+    let state = grid_state(&["ee..", "...@"]);
+    let mut rng = StdRng::seed_from_u64(0);
+    let next = step(&state, PlayerAction::Move(Direction::Right), &mut rng);
+    assert_ne!(
+        next.enemies[0].position, state.enemies[0].position,
+        "enemy 0 must not freeze behind enemy 1"
+    );
+    assert_ne!(
+        next.enemies[0].position, next.enemies[1].position,
+        "two living enemies must never share a tile"
+    );
 }
 
 #[test]
@@ -326,6 +486,8 @@ fn step_sets_died_when_player_hp_reaches_zero() {
             hp: ENEMY_STARTING_HP,
             max_hp: ENEMY_STARTING_HP,
             damage_taken: 0,
+            archetype: EnemyArchetype::Crawler,
+            ranged_cooldown: 0,
         }],
         player_damage_taken: 0,
         staircase: Position { x: 0, y: 0 },
@@ -373,6 +535,8 @@ fn staircase_adjacent_state() -> GameState {
             hp: 0,
             max_hp: ENEMY_STARTING_HP,
             damage_taken: 0,
+            archetype: EnemyArchetype::Crawler,
+            ranged_cooldown: 0,
         }],
         player_damage_taken: 0,
         staircase: Position { x: 2, y: 0 },
@@ -423,6 +587,8 @@ fn died_takes_precedence_over_descended_in_the_same_turn() {
             hp: ENEMY_STARTING_HP,
             max_hp: ENEMY_STARTING_HP,
             damage_taken: 0,
+            archetype: EnemyArchetype::Crawler,
+            ranged_cooldown: 0,
         }],
         player_damage_taken: 0,
         staircase: Position { x: 2, y: 0 },
@@ -475,6 +641,8 @@ fn step_is_a_no_op_once_the_run_has_ended() {
             hp: ENEMY_STARTING_HP,
             max_hp: ENEMY_STARTING_HP,
             damage_taken: 0,
+            archetype: EnemyArchetype::Crawler,
+            ranged_cooldown: 0,
         }],
         player_damage_taken: 0,
         staircase: Position { x: 0, y: 0 },
@@ -555,12 +723,16 @@ fn step_sums_damage_from_multiple_attacking_enemies_in_one_turn() {
                 hp: ENEMY_STARTING_HP,
                 max_hp: ENEMY_STARTING_HP,
                 damage_taken: 0,
+                archetype: EnemyArchetype::Crawler,
+                ranged_cooldown: 0,
             },
             Enemy {
                 position: Position { x: 2, y: 0 },
                 hp: ENEMY_STARTING_HP,
                 max_hp: ENEMY_STARTING_HP,
                 damage_taken: 0,
+                archetype: EnemyArchetype::Crawler,
+                ranged_cooldown: 0,
             },
         ],
         player_damage_taken: 0,
@@ -616,12 +788,16 @@ fn step_enemies_do_not_stack_on_the_same_tile() {
                 hp: ENEMY_STARTING_HP,
                 max_hp: ENEMY_STARTING_HP,
                 damage_taken: 0,
+                archetype: EnemyArchetype::Crawler,
+                ranged_cooldown: 0,
             },
             Enemy {
                 position: Position { x: 1, y: 0 },
                 hp: ENEMY_STARTING_HP,
                 max_hp: ENEMY_STARTING_HP,
                 damage_taken: 0,
+                archetype: EnemyArchetype::Crawler,
+                ranged_cooldown: 0,
             },
         ],
         player_damage_taken: 0,
@@ -826,12 +1002,16 @@ fn ranged_attack_hits_the_closest_enemy_when_multiple_are_in_line() {
             hp: 100,
             max_hp: 100,
             damage_taken: 0,
+            archetype: EnemyArchetype::Crawler,
+            ranged_cooldown: 0,
         },
         Enemy {
             position: Position { x: 5, y: 0 },
             hp: 100,
             max_hp: 100,
             damage_taken: 0,
+            archetype: EnemyArchetype::Crawler,
+            ranged_cooldown: 0,
         },
     ];
 
@@ -868,6 +1048,8 @@ fn ranged_attack_is_blocked_by_a_wall_before_reaching_a_farther_enemy() {
         hp: 100,
         max_hp: 100,
         damage_taken: 0,
+        archetype: EnemyArchetype::Crawler,
+        ranged_cooldown: 0,
     }];
 
     let mut rng = StdRng::seed_from_u64(0);
@@ -1080,6 +1262,8 @@ fn dash_passes_through_a_living_enemy_without_dealing_or_taking_damage() {
         hp: 100,
         max_hp: 100,
         damage_taken: 0,
+        archetype: EnemyArchetype::Crawler,
+        ranged_cooldown: 0,
     }];
 
     let mut rng = StdRng::seed_from_u64(0);
@@ -1125,6 +1309,8 @@ fn dash_lands_exactly_on_the_far_side_of_an_enemy_at_the_end_of_its_distance() {
         hp: 100,
         max_hp: 100,
         damage_taken: 0,
+        archetype: EnemyArchetype::Crawler,
+        ranged_cooldown: 0,
     }];
 
     let mut rng = StdRng::seed_from_u64(0);
@@ -1165,6 +1351,8 @@ fn dash_stops_short_of_an_enemy_with_no_room_to_land_beyond_it() {
         hp: 100,
         max_hp: 100,
         damage_taken: 0,
+        archetype: EnemyArchetype::Crawler,
+        ranged_cooldown: 0,
     }];
 
     let mut rng = StdRng::seed_from_u64(0);
@@ -1231,4 +1419,199 @@ fn move_actions_are_a_no_op_while_choosing_a_reward() {
     assert_eq!(next.player, state.player);
     assert_eq!(next.status, Status::ChoosingReward);
     assert_eq!(next.reward_offer, state.reward_offer);
+}
+
+#[test]
+fn every_archetype_rolls_damage_in_its_own_band() {
+    // The pre-archetype baseline (`MIN_DAMAGE`..=`MAX_DAMAGE`) is Crawler's
+    // band; the others sit either side of it, ordered by how hard they hit.
+    assert_eq!(
+        EnemyArchetype::Crawler.damage_range(),
+        (MIN_DAMAGE, MAX_DAMAGE)
+    );
+    let mut previous_max = 0;
+    for archetype in EnemyArchetype::ALL {
+        let (min, max) = archetype.damage_range();
+        assert!(min >= 1 && min <= max, "{archetype:?} has an empty band");
+        assert!(
+            max >= previous_max,
+            "{archetype:?} should hit at least as hard as the archetype above it"
+        );
+        previous_max = max;
+    }
+}
+
+#[test]
+fn enemy_bump_attack_uses_its_own_archetype_damage_band() {
+    // A Brute's band starts at 2, above the shared baseline's 1 — so a turn
+    // where it lands a hit can never deal less than 2.
+    let state = grid_state(&["@B"]);
+    for seed in 0..500u64 {
+        let mut rng = StdRng::seed_from_u64(seed);
+        // Left is out of bounds, so the player stays adjacent all turn.
+        let next = step(&state, PlayerAction::Move(Direction::Left), &mut rng);
+        let (min, max) = EnemyArchetype::Brute.damage_range();
+        assert!(
+            next.player_damage_taken == 0 || (min..=max).contains(&next.player_damage_taken),
+            "seed {seed} dealt {} damage, outside the Brute band",
+            next.player_damage_taken
+        );
+    }
+}
+
+#[test]
+fn stalker_fires_a_ranged_attack_when_aligned_in_range_and_off_cooldown() {
+    // Exactly `STALKER_RANGED_RANGE` tiles of clear floor between them.
+    let state = grid_state(&["@...k"]);
+    assert_eq!(
+        state.player.x.abs_diff(state.enemies[0].position.x),
+        u32::try_from(STALKER_RANGED_RANGE).unwrap()
+    );
+    let mut rng = StdRng::seed_from_u64(0);
+    // Down is out of bounds, so the player stays aligned all turn.
+    let next = step(&state, PlayerAction::Move(Direction::Down), &mut rng);
+    assert_eq!(
+        next.enemies[0].ranged_cooldown, STALKER_RANGED_COOLDOWN,
+        "firing must put the ranged attack on cooldown"
+    );
+    assert_eq!(
+        next.enemies[0].position, state.enemies[0].position,
+        "a shot replaces the Stalker's move for the turn"
+    );
+}
+
+#[test]
+fn stalker_ranged_attack_can_damage_the_player_from_range() {
+    let state = grid_state(&["@...k"]);
+    let landed = (0..200u64).any(|seed| {
+        let mut rng = StdRng::seed_from_u64(seed);
+        step(&state, PlayerAction::Move(Direction::Down), &mut rng).player_damage_taken > 0
+    });
+    assert!(landed, "a Stalker's shot must be able to hit");
+}
+
+#[test]
+fn stalker_chases_instead_of_firing_when_out_of_range() {
+    let state = grid_state(&["@....k"]);
+    let mut rng = StdRng::seed_from_u64(0);
+    let next = step(&state, PlayerAction::Move(Direction::Down), &mut rng);
+    assert_eq!(next.enemies[0].ranged_cooldown, 0, "nothing was fired");
+    assert_eq!(next.enemies[0].position, Position { x: 4, y: 0 });
+    assert_eq!(next.player_damage_taken, 0);
+}
+
+#[test]
+fn stalker_chases_instead_of_firing_when_not_cardinally_aligned() {
+    let state = grid_state(&["@.....", "....k."]);
+    let mut rng = StdRng::seed_from_u64(0);
+    // Right would break the alignment test, so keep the player still: Down is
+    // out of bounds from y = 0.
+    let next = step(&state, PlayerAction::Move(Direction::Down), &mut rng);
+    assert_eq!(next.enemies[0].ranged_cooldown, 0, "nothing was fired");
+    assert_ne!(next.enemies[0].position, state.enemies[0].position);
+    assert_eq!(next.player_damage_taken, 0);
+}
+
+#[test]
+fn stalker_chases_instead_of_firing_when_a_wall_blocks_the_line() {
+    // Aligned and within range, but the wall at (2, 0) breaks the scan — the
+    // Stalker has to walk around through y = 1.
+    let state = grid_state(&["@.#.k", "....."]);
+    let mut rng = StdRng::seed_from_u64(0);
+    let next = step(&state, PlayerAction::Move(Direction::Down), &mut rng);
+    assert_eq!(next.enemies[0].ranged_cooldown, 0, "nothing was fired");
+    assert_ne!(next.enemies[0].position, state.enemies[0].position);
+    assert_eq!(next.player_damage_taken, 0);
+}
+
+#[test]
+fn stalker_chases_instead_of_firing_while_still_on_cooldown() {
+    let mut state = grid_state(&["@...k"]);
+    state.enemies[0].ranged_cooldown = STALKER_RANGED_COOLDOWN;
+    let mut rng = StdRng::seed_from_u64(0);
+    let next = step(&state, PlayerAction::Move(Direction::Down), &mut rng);
+    assert_eq!(
+        next.enemies[0].ranged_cooldown,
+        STALKER_RANGED_COOLDOWN - 1,
+        "the cooldown ticks down once per turn"
+    );
+    assert_eq!(next.enemies[0].position, Position { x: 3, y: 0 });
+    assert_eq!(next.player_damage_taken, 0);
+}
+
+#[test]
+fn stalker_can_fire_again_once_its_cooldown_expires() {
+    let mut state = grid_state(&["@...k"]);
+    state.player_hp = 1000;
+    state.player_max_hp = 1000;
+    let mut fired_on = Vec::new();
+    for turn in 0..8u64 {
+        let mut rng = StdRng::seed_from_u64(turn);
+        state = step(&state, PlayerAction::Move(Direction::Down), &mut rng);
+        if state.enemies[0].ranged_cooldown == STALKER_RANGED_COOLDOWN {
+            fired_on.push(turn);
+        }
+    }
+    // Fires on turn 0, then every `STALKER_RANGED_COOLDOWN`-th turn after.
+    assert_eq!(fired_on, vec![0, 3, 6]);
+}
+
+#[test]
+fn warlord_reduces_incoming_melee_damage() {
+    let mut state = grid_state(&["@W"]);
+    state.enemies[0].hp = 100;
+    state.enemies[0].max_hp = 100;
+    state.player_min_damage = 10;
+    state.player_max_damage = 10;
+    state.player_hit_chance = 1.0;
+    let mut rng = StdRng::seed_from_u64(0);
+    let next = step(&state, PlayerAction::Move(Direction::Right), &mut rng);
+
+    #[allow(clippy::cast_possible_truncation)]
+    // a fixed 10-damage hit, exactly as the game rounds it
+    let expected = 10 - (10.0 * WARLORD_DAMAGE_REDUCTION).round() as i32;
+    assert_eq!(next.enemies[0].damage_taken, expected);
+    assert_eq!(next.enemies[0].hp, 100 - expected);
+}
+
+#[test]
+fn non_warlord_archetypes_take_full_melee_damage() {
+    let mut state = grid_state(&["@e"]);
+    state.enemies[0].hp = 100;
+    state.enemies[0].max_hp = 100;
+    state.player_min_damage = 10;
+    state.player_max_damage = 10;
+    state.player_hit_chance = 1.0;
+    let mut rng = StdRng::seed_from_u64(0);
+    let next = step(&state, PlayerAction::Move(Direction::Right), &mut rng);
+    assert_eq!(next.enemies[0].damage_taken, 10);
+    assert_eq!(next.enemies[0].hp, 90);
+}
+
+#[test]
+fn warlord_reduces_incoming_ranged_attack_damage() {
+    // Common Ranged Attack reaches 3 tiles — exactly the gap here.
+    let mut state = grid_state(&["@..W"]);
+    state.enemies[0].hp = 100;
+    state.enemies[0].max_hp = 100;
+    state.player_min_damage = 10;
+    state.player_max_damage = 10;
+    state.player_hit_chance = 1.0;
+    state.owned_skills = vec![OwnedSkill {
+        skill: SkillCard::RangedAttack,
+        rarity: RarityTier::Common,
+    }];
+    state.active_skill_cooldowns = vec![(SkillCard::RangedAttack, 0)];
+    let mut rng = StdRng::seed_from_u64(0);
+    let next = step(
+        &state,
+        PlayerAction::UseSkill(SkillCard::RangedAttack, Direction::Right),
+        &mut rng,
+    );
+
+    #[allow(clippy::cast_possible_truncation)]
+    // a fixed 10-damage hit, exactly as the game rounds it
+    let expected = 10 - (10.0 * WARLORD_DAMAGE_REDUCTION).round() as i32;
+    assert_eq!(next.enemies[0].damage_taken, expected);
+    assert_eq!(next.enemies[0].hp, 100 - expected);
 }

@@ -70,6 +70,113 @@ pub enum Status {
     Descended,
 }
 
+/// Flat share of incoming damage a `Warlord` shrugs off. Expressed as a
+/// multiplier so it composes with `scale_damage` exactly like the
+/// percentage-based reward mechanics (`THORNS_MAGNITUDE` and friends).
+pub(crate) const WARLORD_DAMAGE_REDUCTION: f64 = 0.30;
+
+/// How far a `Stalker` can shoot, and how many turns it must wait afterwards.
+/// Flat rather than scaled the way the player's own Ranged Attack is: enemies
+/// have no rarity concept to scale against.
+pub(crate) const STALKER_RANGED_RANGE: i32 = 4;
+
+pub(crate) const STALKER_RANGED_COOLDOWN: u32 = 3;
+
+/// One of the five kinds of enemy. Movement is deliberately identical for all
+/// of them (the shared BFS chase in `combat.rs`) — an archetype only changes
+/// stats, glyph, the depth it starts appearing at, and, for `Stalker` and
+/// `Warlord`, one extra combat behavior. Declared shallow-to-deep by
+/// `unlock_depth`, an order `dungeon.rs`'s spawn weighting relies on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EnemyArchetype {
+    Skulker,
+    Crawler,
+    Stalker,
+    Brute,
+    Warlord,
+}
+
+impl EnemyArchetype {
+    /// Every archetype, shallow-to-deep — the order `dungeon.rs` weights
+    /// spawns by and the order the HUD/tests iterate in.
+    pub const ALL: [EnemyArchetype; 5] = [
+        EnemyArchetype::Skulker,
+        EnemyArchetype::Crawler,
+        EnemyArchetype::Stalker,
+        EnemyArchetype::Brute,
+        EnemyArchetype::Warlord,
+    ];
+
+    /// Max HP at `STARTING_DEPTH`, before `dungeon.rs` adds its per-depth
+    /// scaling. `Crawler` is the pre-archetype baseline (`ENEMY_STARTING_HP`),
+    /// with the others spread either side of it.
+    pub fn base_max_hp(self) -> i32 {
+        match self {
+            EnemyArchetype::Skulker => 3,
+            EnemyArchetype::Crawler => ENEMY_STARTING_HP,
+            EnemyArchetype::Stalker => 7,
+            EnemyArchetype::Brute => 9,
+            EnemyArchetype::Warlord => 13,
+        }
+    }
+
+    /// The `(min, max)` damage roll this archetype deals, replacing the single
+    /// shared `MIN_DAMAGE`/`MAX_DAMAGE` pair every enemy used to roll. Scaled
+    /// off that baseline (`Crawler`) roughly in step with `base_max_hp`:
+    /// ~60% for `Skulker`, ~130% `Stalker`, ~160% `Brute`, ~200% `Warlord`,
+    /// rounded to whole HP.
+    pub fn damage_range(self) -> (i32, i32) {
+        match self {
+            EnemyArchetype::Skulker => (1, 2),
+            EnemyArchetype::Crawler => (MIN_DAMAGE, MAX_DAMAGE),
+            EnemyArchetype::Stalker => (1, 5),
+            EnemyArchetype::Brute => (2, 6),
+            EnemyArchetype::Warlord => (2, 8),
+        }
+    }
+
+    /// The shallowest `depth` this archetype can be spawned at.
+    pub fn unlock_depth(self) -> u32 {
+        match self {
+            EnemyArchetype::Skulker | EnemyArchetype::Crawler => 1,
+            EnemyArchetype::Stalker => 5,
+            EnemyArchetype::Brute => 10,
+            EnemyArchetype::Warlord => 15,
+        }
+    }
+
+    /// The character the Bevy layer renders this archetype with. `Crawler`
+    /// keeps the `e` every enemy used to share.
+    pub fn glyph(self) -> &'static str {
+        match self {
+            EnemyArchetype::Skulker => "s",
+            EnemyArchetype::Crawler => "e",
+            EnemyArchetype::Stalker => "k",
+            EnemyArchetype::Brute => "B",
+            EnemyArchetype::Warlord => "W",
+        }
+    }
+
+    /// Share of every incoming hit this archetype shrugs off, as a multiplier
+    /// for `scale_damage`. 0.0 for everything but `Warlord`.
+    pub fn damage_reduction(self) -> f64 {
+        match self {
+            EnemyArchetype::Warlord => WARLORD_DAMAGE_REDUCTION,
+            _ => 0.0,
+        }
+    }
+
+    /// `(range, cooldown)` for the archetype's ranged attack, or `None` if it
+    /// only ever fights in melee. Returning the pair (rather than matching on
+    /// `Stalker` in `combat.rs`) keeps every archetype stat in this one impl.
+    pub fn ranged_attack(self) -> Option<(i32, u32)> {
+        match self {
+            EnemyArchetype::Stalker => Some((STALKER_RANGED_RANGE, STALKER_RANGED_COOLDOWN)),
+            _ => None,
+        }
+    }
+}
+
 /// A single enemy on the current level. Reaching zero `hp` means it is
 /// defeated but not yet removed from `GameState.enemies` (it stops acting
 /// and blocking movement — see `step`).
@@ -81,6 +188,14 @@ pub struct Enemy {
     /// Damage dealt to this enemy by the turn that produced this state, or 0
     /// when nothing landed. See `GameState::player_damage_taken`.
     pub damage_taken: i32,
+    pub archetype: EnemyArchetype,
+    /// Turns until this enemy's ranged attack is usable again; 0 means ready.
+    /// Per-enemy rather than a `GameState`-level `Vec<(key, turns)>` like
+    /// `active_skill_cooldowns`, because the "key" here is the enemy itself —
+    /// keeping it inline rules out the index drifting out of sync with
+    /// `GameState.enemies`. Always 0, and never read, for an archetype whose
+    /// `EnemyArchetype::ranged_attack` is `None`.
+    pub ranged_cooldown: u32,
 }
 
 #[derive(Debug, Clone)]

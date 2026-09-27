@@ -328,7 +328,7 @@ mod tests {
     use super::*;
     use crate::combat::{Direction, PlayerAction, step};
     use crate::game::{
-        ENEMY_STARTING_HP, Enemy, PLAYER_STARTING_HIT_CHANCE, PLAYER_STARTING_HP,
+        ENEMY_STARTING_HP, Enemy, EnemyArchetype, PLAYER_STARTING_HIT_CHANCE, PLAYER_STARTING_HP,
         PLAYER_STARTING_MAX_DAMAGE, PLAYER_STARTING_MIN_DAMAGE, Position, Tile,
     };
     use rand::SeedableRng;
@@ -355,6 +355,8 @@ mod tests {
                 hp: 0,
                 max_hp: ENEMY_STARTING_HP,
                 damage_taken: 0,
+                archetype: EnemyArchetype::Crawler,
+                ranged_cooldown: 0,
             }],
             player_damage_taken: 0,
             staircase: Position { x: 2, y: 0 },
