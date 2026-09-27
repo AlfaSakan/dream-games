@@ -95,12 +95,23 @@ pub(crate) const REWARD_CARD_HEADER_OFFSET: f32 = TILE_SIZE * 1.5;
 
 pub(crate) const REWARD_CARD_PANEL_WIDTH: f32 = TILE_SIZE * 16.0;
 pub(crate) const REWARD_CARD_PANEL_HEIGHT: f32 = REWARD_CARD_LINE_HEIGHT * 0.9;
-/// How far the tinted fill is inset from the border on each side.
-pub(crate) const REWARD_CARD_PANEL_BORDER_INSET: f32 = 3.0;
-pub(crate) const REWARD_CARD_PANEL_BORDER_COLOR: Color = Color::srgb(0.15, 0.15, 0.2);
+/// How far a bordered panel's tinted/solid fill is inset from its border on
+/// each side. Shared by reward cards, the owned-skill HUD, and `DepthHud`.
+pub(crate) const PANEL_BORDER_INSET: f32 = 3.0;
+pub(crate) const PANEL_BORDER_COLOR: Color = Color::srgb(0.15, 0.15, 0.2);
 
 #[derive(Component)]
 pub(crate) struct DepthHud;
+
+/// The static backing panel behind `DepthHud`'s text, always visible (no
+/// rarity tint, no show/hide toggling) — just gives the depth counter a
+/// solid background instead of floating directly over the tile grid.
+#[derive(Component)]
+pub(crate) struct DepthHudPanel;
+
+pub(crate) const DEPTH_HUD_PANEL_WIDTH: f32 = TILE_SIZE * 6.0;
+pub(crate) const DEPTH_HUD_PANEL_HEIGHT: f32 = TILE_SIZE * 1.1;
+pub(crate) const DEPTH_HUD_PANEL_FILL_COLOR: Color = Color::srgba(0.1, 0.1, 0.15, 0.6);
 
 /// UI-only: which owned active skill (if any) is armed, awaiting a
 /// direction key. Not part of `GameState`/pure game logic — arming has no
@@ -116,9 +127,16 @@ pub(crate) struct ArmedSkill(pub(crate) Option<SkillCard>);
 #[derive(Component)]
 pub(crate) struct OwnedSkillHud(pub(crate) SkillCard);
 
-/// The rarity-tinted background swatch behind an `OwnedSkillHud` line.
+/// The rarity-tinted fill inset behind an `OwnedSkillHud` line, paired with
+/// an `OwnedSkillHudPanelBorder` — mirrors `RewardCardPanelFill`.
 #[derive(Component)]
 pub(crate) struct OwnedSkillHudPanel(pub(crate) SkillCard);
+
+/// The dark border around an owned-skill HUD panel, giving it the same
+/// panel-like edge as a reward card. Shown/hidden in lockstep with its
+/// `OwnedSkillHudPanel` fill, but never changes color.
+#[derive(Component)]
+pub(crate) struct OwnedSkillHudPanelBorder(pub(crate) SkillCard);
 
 pub(crate) const OWNED_SKILL_HUD_LINE_HEIGHT: f32 = TILE_SIZE;
 pub(crate) const OWNED_SKILL_HUD_PANEL_WIDTH: f32 = TILE_SIZE * 7.0;

@@ -1,13 +1,14 @@
 use bevy::prelude::*;
 
 use crate::components::{
-    DAMAGE_TEXT_COLOR, DAMAGE_TEXT_DURATION, DAMAGE_TEXT_FONT_SIZE, DepthHud, ENEMY_GLYPH_COLOR,
+    DAMAGE_TEXT_COLOR, DAMAGE_TEXT_DURATION, DAMAGE_TEXT_FONT_SIZE, DEPTH_HUD_PANEL_FILL_COLOR,
+    DEPTH_HUD_PANEL_HEIGHT, DEPTH_HUD_PANEL_WIDTH, DepthHud, DepthHudPanel, ENEMY_GLYPH_COLOR,
     ENEMY_HP_FG_COLOR, EnemyGlyph, EnemyHpBarBg, EnemyHpBarFg, EnemyId, FLOATING_TEXT_CAP,
     FloatingDamageText, HP_BAR_HEIGHT, HP_BAR_WIDTH, HP_BAR_Y_OFFSET, Level,
     OWNED_SKILL_HUD_LINE_HEIGHT, OWNED_SKILL_HUD_PANEL_HEIGHT, OWNED_SKILL_HUD_PANEL_WIDTH,
-    OwnedSkillHud, OwnedSkillHudPanel, PLAYER_GLYPH_COLOR, PLAYER_HP_FG_COLOR, PlayerGlyph,
-    PlayerHpBarBg, PlayerHpBarFg, REWARD_CARD_HEADER_OFFSET, REWARD_CARD_LINE_HEIGHT,
-    REWARD_CARD_PANEL_BORDER_COLOR, REWARD_CARD_PANEL_BORDER_INSET, REWARD_CARD_PANEL_HEIGHT,
+    OwnedSkillHud, OwnedSkillHudPanel, OwnedSkillHudPanelBorder, PANEL_BORDER_COLOR,
+    PANEL_BORDER_INSET, PLAYER_GLYPH_COLOR, PLAYER_HP_FG_COLOR, PlayerGlyph, PlayerHpBarBg,
+    PlayerHpBarFg, REWARD_CARD_HEADER_OFFSET, REWARD_CARD_LINE_HEIGHT, REWARD_CARD_PANEL_HEIGHT,
     REWARD_CARD_PANEL_WIDTH, RestartScreenGlyph, RewardCardGlyph, RewardCardPanelBorder,
     RewardCardPanelFill, SKILL_FX_CAP, SkillEffectFx, TILE_SIZE, TileGlyph,
 };
@@ -17,6 +18,43 @@ use crate::rewards::SkillCard;
 
 pub(crate) fn spawn_camera(mut commands: Commands) {
     commands.spawn(Camera2d);
+}
+
+/// Spawns a two-layer bordered panel: a full-size `border_marker` sprite in
+/// `PANEL_BORDER_COLOR`, plus a `fill_marker` sprite inset by
+/// `PANEL_BORDER_INSET` on each side and offset `0.1` above it on the Z axis.
+/// Shared by reward cards, the owned-skill HUD, and `DepthHud` so the whole
+/// HUD reads as one consistent panel style.
+fn spawn_bordered_panel(
+    commands: &mut Commands,
+    translation: Vec3,
+    size: Vec2,
+    fill_color: Color,
+    visibility: Visibility,
+    border_marker: impl Bundle,
+    fill_marker: impl Bundle,
+) {
+    commands.spawn((
+        Sprite {
+            color: PANEL_BORDER_COLOR,
+            custom_size: Some(size),
+            ..default()
+        },
+        Transform::from_translation(translation),
+        visibility,
+        border_marker,
+    ));
+
+    commands.spawn((
+        Sprite {
+            color: fill_color,
+            custom_size: Some(size - Vec2::splat(PANEL_BORDER_INSET * 2.0)),
+            ..default()
+        },
+        Transform::from_translation(translation + Vec3::new(0.0, 0.0, 0.1)),
+        visibility,
+        fill_marker,
+    ));
 }
 
 #[allow(clippy::needless_pass_by_value)] // Bevy systems require Res<T> by value, not &Res<T>
@@ -121,6 +159,22 @@ fn spawn_hp_bar(
 
 #[allow(clippy::cast_precision_loss)] // grid coords are tile counts, far below f32's 24-bit mantissa
 pub(crate) fn spawn_hud(mut commands: Commands) {
+    let panel_translation = Vec3::new(
+        -(GRID_WIDTH as f32) * TILE_SIZE / 2.0 + DEPTH_HUD_PANEL_WIDTH / 2.0
+            - PANEL_BORDER_INSET,
+        (GRID_HEIGHT as f32) * TILE_SIZE / 2.0 + TILE_SIZE + TILE_SIZE * 0.3,
+        9.0,
+    );
+    spawn_bordered_panel(
+        &mut commands,
+        panel_translation,
+        Vec2::new(DEPTH_HUD_PANEL_WIDTH, DEPTH_HUD_PANEL_HEIGHT),
+        DEPTH_HUD_PANEL_FILL_COLOR,
+        Visibility::Visible,
+        DepthHudPanel,
+        DepthHudPanel,
+    );
+
     commands.spawn((
         Text2d::new(format!("Depth: {STARTING_DEPTH}")),
         TextFont {
@@ -148,23 +202,15 @@ pub(crate) fn spawn_owned_skill_hud(mut commands: Commands) {
     for (i, skill) in SkillCard::ALL.into_iter().enumerate() {
         let y = (GRID_HEIGHT as f32) * TILE_SIZE / 2.0 - OWNED_SKILL_HUD_LINE_HEIGHT * i as f32;
 
-        commands.spawn((
-            Sprite {
-                color: Color::NONE,
-                custom_size: Some(Vec2::new(
-                    OWNED_SKILL_HUD_PANEL_WIDTH,
-                    OWNED_SKILL_HUD_PANEL_HEIGHT,
-                )),
-                ..default()
-            },
-            Transform::from_translation(Vec3::new(
-                origin_x + OWNED_SKILL_HUD_PANEL_WIDTH / 2.0,
-                y,
-                4.0,
-            )),
+        spawn_bordered_panel(
+            &mut commands,
+            Vec3::new(origin_x + OWNED_SKILL_HUD_PANEL_WIDTH / 2.0, y, 4.0),
+            Vec2::new(OWNED_SKILL_HUD_PANEL_WIDTH, OWNED_SKILL_HUD_PANEL_HEIGHT),
+            Color::NONE,
             Visibility::Hidden,
+            OwnedSkillHudPanelBorder(skill),
             OwnedSkillHudPanel(skill),
-        ));
+        );
 
         commands.spawn((
             Text2d::new(""),
@@ -202,30 +248,15 @@ pub(crate) fn spawn_reward_screen(mut commands: Commands) {
         #[allow(clippy::cast_precision_loss)] // i is at most 2
         let y = -REWARD_CARD_HEADER_OFFSET - REWARD_CARD_LINE_HEIGHT * i as f32;
 
-        commands.spawn((
-            Sprite {
-                color: REWARD_CARD_PANEL_BORDER_COLOR,
-                custom_size: Some(Vec2::new(REWARD_CARD_PANEL_WIDTH, REWARD_CARD_PANEL_HEIGHT)),
-                ..default()
-            },
-            Transform::from_translation(Vec3::new(0.0, y, 5.0)),
+        spawn_bordered_panel(
+            &mut commands,
+            Vec3::new(0.0, y, 5.0),
+            Vec2::new(REWARD_CARD_PANEL_WIDTH, REWARD_CARD_PANEL_HEIGHT),
+            Color::NONE,
             Visibility::Hidden,
             RewardCardPanelBorder(i),
-        ));
-
-        commands.spawn((
-            Sprite {
-                color: Color::NONE,
-                custom_size: Some(Vec2::new(
-                    REWARD_CARD_PANEL_WIDTH - REWARD_CARD_PANEL_BORDER_INSET * 2.0,
-                    REWARD_CARD_PANEL_HEIGHT - REWARD_CARD_PANEL_BORDER_INSET * 2.0,
-                )),
-                ..default()
-            },
-            Transform::from_translation(Vec3::new(0.0, y, 5.1)),
-            Visibility::Hidden,
             RewardCardPanelFill(i),
-        ));
+        );
 
         commands.spawn((
             Text2d::new(""),

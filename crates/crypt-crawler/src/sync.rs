@@ -3,8 +3,9 @@ use bevy::prelude::*;
 use crate::components::{
     DAMAGE_TEXT_DURATION, DamageFlash, DepthHud, EnemyGlyph, EnemyHpBarBg, EnemyHpBarFg, EnemyId,
     FloatingDamageText, HP_BAR_Y_OFFSET, Level, OwnedSkillHud, OwnedSkillHudPanel,
-    PlayerGlyph, PlayerHpBarBg, PlayerHpBarFg, RISE_SPEED, RestartScreenGlyph, RewardCardGlyph,
-    RewardCardPanelBorder, RewardCardPanelFill, SkillEffectFx, TileGlyph,
+    OwnedSkillHudPanelBorder, PlayerGlyph, PlayerHpBarBg, PlayerHpBarFg, RISE_SPEED,
+    RestartScreenGlyph, RewardCardGlyph, RewardCardPanelBorder, RewardCardPanelFill,
+    SkillEffectFx, TileGlyph,
 };
 use crate::game::Status;
 use crate::render::{
@@ -255,10 +256,15 @@ pub(crate) fn sync_depth_hud(level: Res<Level>, mut query: Query<&mut Text2d, Wi
 /// "[key] Name: READY" or "[key] Name: N" turns remaining; passives show
 /// their rarity-scaled magnitude, e.g. "Thorns 25%".
 #[allow(clippy::needless_pass_by_value)] // Bevy systems require Res<T> by value, not &Res<T>
+#[allow(clippy::type_complexity)] // Bevy query filters read clearest inline here
 pub(crate) fn sync_owned_skill_hud(
     level: Res<Level>,
     mut text_query: Query<(&OwnedSkillHud, &mut Text2d, &mut Visibility), Without<OwnedSkillHudPanel>>,
     mut panel_query: Query<(&OwnedSkillHudPanel, &mut Sprite, &mut Visibility), Without<OwnedSkillHud>>,
+    mut border_query: Query<
+        (&OwnedSkillHudPanelBorder, &mut Visibility),
+        (Without<OwnedSkillHud>, Without<OwnedSkillHudPanel>),
+    >,
 ) {
     if !level.is_changed() {
         return;
@@ -312,6 +318,14 @@ pub(crate) fn sync_owned_skill_hud(
         };
         sprite.color = rarity_color(owned.rarity).with_alpha(0.3);
         *visibility = Visibility::Visible;
+    }
+
+    for (border, mut visibility) in &mut border_query {
+        *visibility = if level.state.owned_skills.iter().any(|o| o.skill == border.0) {
+            Visibility::Visible
+        } else {
+            Visibility::Hidden
+        };
     }
 }
 
