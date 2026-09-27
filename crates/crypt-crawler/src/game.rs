@@ -133,6 +133,22 @@ pub struct GameState {
     /// cooldowns always reset to ready on death and on depth descent, unlike
     /// `owned_skills` itself which is only wiped on death.
     pub active_skill_cooldowns: Vec<(SkillCard, u32)>,
+    /// Rendering-only signal: the tile a Ranged Attack's beam traveled to
+    /// this turn (the enemy it hit, or the furthest tile reached on a miss),
+    /// or `None` if Ranged Attack wasn't used this turn. Reset every turn by
+    /// `reset_flash_fields`, exactly like `player_damage_taken`.
+    pub ranged_attack_target: Option<Position>,
+    /// Rendering-only signal: `(pre-dash, post-dash)` player position for a
+    /// Dash used this turn, or `None` if Dash wasn't used this turn. Reset
+    /// every turn by `reset_flash_fields`.
+    pub dash_trail: Option<(Position, Position)>,
+    /// Rendering-only signal: HP healed by Lifesteal this turn, or 0 if
+    /// Lifesteal didn't trigger. Reset every turn by `reset_flash_fields`.
+    pub player_healed: i32,
+    /// Rendering-only signal: `(enemy index, amount reflected)` for every
+    /// enemy Thorns reflected damage onto this turn. Reset every turn by
+    /// `reset_flash_fields`.
+    pub thorns_triggered: Vec<(usize, i32)>,
 }
 
 impl GameState {
@@ -158,4 +174,8 @@ pub(crate) fn reset_flash_fields(state: &mut GameState) {
     for enemy in &mut state.enemies {
         enemy.damage_taken = 0;
     }
+    state.ranged_attack_target = None;
+    state.dash_trail = None;
+    state.player_healed = 0;
+    state.thorns_triggered = Vec::new();
 }

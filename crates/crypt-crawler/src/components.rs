@@ -19,14 +19,19 @@ pub(crate) const FLASH_COLOR: Color = Color::WHITE;
 pub(crate) const FLASH_DURATION: f32 = 0.15;
 
 pub(crate) const DAMAGE_TEXT_COLOR: Color = Color::srgb(1.0, 0.25, 0.25);
+/// Reflected-damage number color (Thorns), distinct from a plain hit so a
+/// reflected tick reads differently from the attack that provoked it.
+pub(crate) const THORNS_TEXT_COLOR: Color = Color::srgb(1.0, 0.6, 0.15);
+/// Healed-HP number color (Lifesteal).
+pub(crate) const HEAL_TEXT_COLOR: Color = Color::srgb(0.3, 1.0, 0.4);
 pub(crate) const DAMAGE_TEXT_DURATION: f32 = 0.75;
 pub(crate) const DAMAGE_TEXT_FONT_SIZE: f32 = TILE_SIZE * 0.75;
 /// How far, in world units per second, a floating damage number drifts up.
 pub(crate) const RISE_SPEED: f32 = 24.0;
-/// Fixed pool size for floating damage numbers: every enemy plus the player
-/// can land/take a hit in the same turn, so this is the most that can be
-/// shown at once.
-pub(crate) const FLOATING_TEXT_CAP: usize = ENEMY_CAP + 1;
+/// Fixed pool size for floating damage numbers. Sized for every enemy plus
+/// the player taking damage, plus a Lifesteal heal number and one Thorns
+/// reflect number landing in the same turn.
+pub(crate) const FLOATING_TEXT_CAP: usize = ENEMY_CAP + 3;
 
 /// `layout_generation` only changes when a brand-new dungeon layout is
 /// generated (startup / restart), not on every turn's `step()` call — it
@@ -72,11 +77,27 @@ pub(crate) struct RestartScreenGlyph;
 #[derive(Component)]
 pub(crate) struct RewardCardGlyph(pub(crate) usize);
 
+/// The dark border behind a reward-card slot's text line, giving it a
+/// panel-like edge. Sized `REWARD_CARD_PANEL_WIDTH`x`REWARD_CARD_PANEL_HEIGHT`.
+#[derive(Component)]
+pub(crate) struct RewardCardPanelBorder(pub(crate) usize);
+
+/// The rarity-tinted fill inset within a `RewardCardPanelBorder`, so a
+/// Legendary card's panel reads as visibly different from a Common one.
+#[derive(Component)]
+pub(crate) struct RewardCardPanelFill(pub(crate) usize);
+
 pub(crate) const REWARD_CARD_LINE_HEIGHT: f32 = TILE_SIZE * 1.4;
 /// Vertical gap below the `RestartScreenGlyph` heading before the first
 /// reward-card line, so the two don't render on top of each other — both are
 /// otherwise centered at the same (0, 0) origin.
 pub(crate) const REWARD_CARD_HEADER_OFFSET: f32 = TILE_SIZE * 1.5;
+
+pub(crate) const REWARD_CARD_PANEL_WIDTH: f32 = TILE_SIZE * 16.0;
+pub(crate) const REWARD_CARD_PANEL_HEIGHT: f32 = REWARD_CARD_LINE_HEIGHT * 0.9;
+/// How far the tinted fill is inset from the border on each side.
+pub(crate) const REWARD_CARD_PANEL_BORDER_INSET: f32 = 3.0;
+pub(crate) const REWARD_CARD_PANEL_BORDER_COLOR: Color = Color::srgb(0.15, 0.15, 0.2);
 
 #[derive(Component)]
 pub(crate) struct DepthHud;
@@ -88,28 +109,68 @@ pub(crate) struct DepthHud;
 #[derive(Resource, Default)]
 pub(crate) struct ArmedSkill(pub(crate) Option<SkillCard>);
 
-/// One of the fixed active-skill status lines shown once that skill is
-/// owned, tagged with which skill it reports on.
+/// One of the fixed owned-skill status lines shown once that skill (active
+/// or passive) is owned, tagged with which skill it reports on. Shown as a
+/// small rarity-tinted panel (`OwnedSkillHudPanel`) + this text label,
+/// stacked in `SkillCard::ALL` order below `DepthHud`.
 #[derive(Component)]
-pub(crate) struct ActiveSkillHud(pub(crate) SkillCard);
+pub(crate) struct OwnedSkillHud(pub(crate) SkillCard);
+
+/// The rarity-tinted background swatch behind an `OwnedSkillHud` line.
+#[derive(Component)]
+pub(crate) struct OwnedSkillHudPanel(pub(crate) SkillCard);
+
+pub(crate) const OWNED_SKILL_HUD_LINE_HEIGHT: f32 = TILE_SIZE;
+pub(crate) const OWNED_SKILL_HUD_PANEL_WIDTH: f32 = TILE_SIZE * 7.0;
+pub(crate) const OWNED_SKILL_HUD_PANEL_HEIGHT: f32 = TILE_SIZE * 0.9;
 
 /// Tints whatever it is attached to (a glyph's `TextColor` or an HP bar's
-/// `Sprite`) with `FLASH_COLOR` for the length of `timer`, then restores
+/// `Sprite`) with `flash_color` for the length of `timer`, then restores
 /// `base_color` and removes itself. Re-inserting it on an entity that is
-/// already flashing simply restarts the timer.
+/// already flashing simply restarts the timer. `flash_color` is `FLASH_COLOR`
+/// (white) for a hit, but e.g. `HEAL_TEXT_COLOR` (green) for a Lifesteal
+/// pulse — so a heal reads differently from a hit even if both land the same
+/// turn.
 #[derive(Component)]
 pub(crate) struct DamageFlash {
     pub(crate) timer: Timer,
     pub(crate) base_color: Color,
+    pub(crate) flash_color: Color,
 }
 
-/// A "-N" number that drifts upward and fades out. It is an independent
+/// A "-N"/"+N" number that drifts upward and fades out. It is an independent
 /// entity rather than a child of the damaged character, so it survives —
 /// and keeps animating — even when a killing blow hides the enemy's glyph.
+/// `base_color` is set per-use at claim time (`spawn_floating_text`) so the
+/// same pool can show a red damage number, an orange Thorns reflect number,
+/// or a green Lifesteal heal number.
 #[derive(Component)]
 pub(crate) struct FloatingDamageText {
     pub(crate) timer: Timer,
+    pub(crate) base_color: Color,
 }
+
+/// An axis-aligned beam/trail effect between two tile positions — the shared
+/// rendering for Ranged Attack's beam and Dash's motion trail, differing only
+/// in the color/thickness/duration passed to `spawn_skill_effect_fx`.
+/// `base_color` drives its fade, exactly like `FloatingDamageText`.
+#[derive(Component)]
+pub(crate) struct SkillEffectFx {
+    pub(crate) timer: Timer,
+    pub(crate) base_color: Color,
+}
+
+/// Fixed pool size for `SkillEffectFx`: only one active skill can be used per
+/// turn, but 2 slots avoid any edge-case contention with headroom to spare.
+pub(crate) const SKILL_FX_CAP: usize = 2;
+
+pub(crate) const RANGED_BEAM_COLOR: Color = Color::srgb(1.0, 0.9, 0.25);
+pub(crate) const RANGED_BEAM_THICKNESS: f32 = 5.0;
+pub(crate) const RANGED_BEAM_DURATION: f32 = 0.25;
+
+pub(crate) const DASH_TRAIL_COLOR: Color = Color::srgba(0.3, 0.85, 1.0, 0.6);
+pub(crate) const DASH_TRAIL_THICKNESS: f32 = TILE_SIZE * 0.5;
+pub(crate) const DASH_TRAIL_DURATION: f32 = 0.2;
 
 /// Tags a tile-background glyph with the index into `GameState.tiles` it
 /// renders. `generate_level` always produces a `GRID_WIDTH`x`GRID_HEIGHT`

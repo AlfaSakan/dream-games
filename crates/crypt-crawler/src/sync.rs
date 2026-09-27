@@ -1,16 +1,16 @@
 use bevy::prelude::*;
 
 use crate::components::{
-    ActiveSkillHud, DAMAGE_TEXT_COLOR, DAMAGE_TEXT_DURATION, DamageFlash, DepthHud, EnemyGlyph,
-    EnemyHpBarBg, EnemyHpBarFg, EnemyId, FLASH_COLOR, FloatingDamageText, HP_BAR_Y_OFFSET, Level,
+    DAMAGE_TEXT_DURATION, DamageFlash, DepthHud, EnemyGlyph, EnemyHpBarBg, EnemyHpBarFg, EnemyId,
+    FloatingDamageText, HP_BAR_Y_OFFSET, Level, OwnedSkillHud, OwnedSkillHudPanel,
     PlayerGlyph, PlayerHpBarBg, PlayerHpBarFg, RISE_SPEED, RestartScreenGlyph, RewardCardGlyph,
-    TileGlyph,
+    RewardCardPanelBorder, RewardCardPanelFill, SkillEffectFx, TileGlyph,
 };
 use crate::game::Status;
 use crate::render::{
     hp_bar_translation, rarity_color, tile_glyph_and_color, tile_translation, update_hp_bar_fg,
 };
-use crate::rewards::SkillCard;
+use crate::rewards::{LIFESTEAL_MAGNITUDE, SkillCard, THORNS_MAGNITUDE};
 
 /// The tile layout never changes within a level — only `layout_generation`
 /// ticking (a brand-new dungeon, on startup/restart) should trigger
@@ -179,31 +179,35 @@ pub(crate) fn sync_restart_screen(
     }
 }
 
-/// Shows/updates the 3 reward-card choice lines while `Status::ChoosingReward`
-/// (name + rarity-scaled magnitude, tinted by rarity), hides them otherwise.
+/// Shows/updates the 3 reward-card choice lines (+ backing panels) while
+/// `Status::ChoosingReward` (name + rarity-scaled magnitude, tinted by
+/// rarity), hides them otherwise.
 #[allow(clippy::needless_pass_by_value)] // Bevy systems require Res<T> by value, not &Res<T>
+#[allow(clippy::type_complexity)] // Bevy query filters read clearest inline here
 pub(crate) fn sync_reward_screen(
     level: Res<Level>,
-    mut query: Query<(
-        &RewardCardGlyph,
-        &mut Text2d,
-        &mut TextColor,
-        &mut Visibility,
-    )>,
+    mut glyph_query: Query<
+        (&RewardCardGlyph, &mut Text2d, &mut TextColor, &mut Visibility),
+        (Without<RewardCardPanelBorder>, Without<RewardCardPanelFill>),
+    >,
+    mut border_query: Query<
+        (&RewardCardPanelBorder, &mut Visibility),
+        (Without<RewardCardGlyph>, Without<RewardCardPanelFill>),
+    >,
+    mut fill_query: Query<
+        (&RewardCardPanelFill, &mut Sprite, &mut Visibility),
+        (Without<RewardCardGlyph>, Without<RewardCardPanelBorder>),
+    >,
 ) {
     if !level.is_changed() {
         return;
     }
-    for (id, mut text, mut color, mut visibility) in &mut query {
-        let Status::ChoosingReward = level.state.status else {
-            *visibility = Visibility::Hidden;
-            continue;
-        };
-        let Some(offer) = level
-            .state
-            .reward_offer
-            .and_then(|offer| offer.get(id.0).copied())
-        else {
+    let active_offer = matches!(level.state.status, Status::ChoosingReward)
+        .then(|| level.state.reward_offer)
+        .flatten();
+
+    for (id, mut text, mut color, mut visibility) in &mut glyph_query {
+        let Some(offer) = active_offer.and_then(|offer| offer.get(id.0).copied()) else {
             *visibility = Visibility::Hidden;
             continue;
         };
@@ -214,6 +218,23 @@ pub(crate) fn sync_reward_screen(
             offer.rarity.name()
         );
         color.0 = rarity_color(offer.rarity);
+        *visibility = Visibility::Visible;
+    }
+
+    for (id, mut visibility) in &mut border_query {
+        *visibility = if active_offer.and_then(|offer| offer.get(id.0).copied()).is_some() {
+            Visibility::Visible
+        } else {
+            Visibility::Hidden
+        };
+    }
+
+    for (id, mut sprite, mut visibility) in &mut fill_query {
+        let Some(offer) = active_offer.and_then(|offer| offer.get(id.0).copied()) else {
+            *visibility = Visibility::Hidden;
+            continue;
+        };
+        sprite.color = rarity_color(offer.rarity).with_alpha(0.25);
         *visibility = Visibility::Visible;
     }
 }
@@ -229,37 +250,67 @@ pub(crate) fn sync_depth_hud(level: Res<Level>, mut query: Query<&mut Text2d, Wi
     text.0 = format!("Depth: {}", level.state.depth);
 }
 
-/// Shows "[key] Name: READY" once a skill is owned, or "[key] Name: N" with
-/// the turns remaining while it's on cooldown; hidden until owned.
+/// Shows every owned skill (active or passive) as a small rarity-tinted
+/// panel + label, hidden until that skill is owned. Actives show
+/// "[key] Name: READY" or "[key] Name: N" turns remaining; passives show
+/// their rarity-scaled magnitude, e.g. "Thorns 25%".
 #[allow(clippy::needless_pass_by_value)] // Bevy systems require Res<T> by value, not &Res<T>
-pub(crate) fn sync_active_skill_hud(
+pub(crate) fn sync_owned_skill_hud(
     level: Res<Level>,
-    mut query: Query<(&ActiveSkillHud, &mut Text2d, &mut Visibility)>,
+    mut text_query: Query<(&OwnedSkillHud, &mut Text2d, &mut Visibility), Without<OwnedSkillHudPanel>>,
+    mut panel_query: Query<(&OwnedSkillHudPanel, &mut Sprite, &mut Visibility), Without<OwnedSkillHud>>,
 ) {
     if !level.is_changed() {
         return;
     }
-    for (hud, mut text, mut visibility) in &mut query {
-        if !level.state.owned_skills.iter().any(|o| o.skill == hud.0) {
+    for (hud, mut text, mut visibility) in &mut text_query {
+        let Some(owned) = level.state.owned_skills.iter().find(|o| o.skill == hud.0) else {
             *visibility = Visibility::Hidden;
             continue;
-        }
-        let remaining = level
-            .state
-            .active_skill_cooldowns
-            .iter()
-            .find(|(s, _)| *s == hud.0)
-            .map_or(0, |(_, r)| *r);
-        let (key_label, name) = match hud.0 {
-            SkillCard::RangedAttack => ("Q", "Ranged Attack"),
-            SkillCard::Dash => ("E", "Dash"),
-            SkillCard::Thorns | SkillCard::Lifesteal => ("?", ""),
         };
-        text.0 = if remaining == 0 {
-            format!("[{key_label}] {name}: READY")
-        } else {
-            format!("[{key_label}] {name}: {remaining}")
+        text.0 = match hud.0 {
+            SkillCard::RangedAttack | SkillCard::Dash => {
+                let remaining = level
+                    .state
+                    .active_skill_cooldowns
+                    .iter()
+                    .find(|(s, _)| *s == hud.0)
+                    .map_or(0, |(_, r)| *r);
+                let (key_label, name) = match hud.0 {
+                    SkillCard::RangedAttack => ("Q", "Ranged Attack"),
+                    SkillCard::Dash => ("E", "Dash"),
+                    SkillCard::Thorns | SkillCard::Lifesteal => unreachable!(),
+                };
+                if remaining == 0 {
+                    format!("[{key_label}] {name}: READY")
+                } else {
+                    format!("[{key_label}] {name}: {remaining}")
+                }
+            }
+            #[allow(clippy::cast_possible_truncation, clippy::cast_precision_loss)] // percentage values are small, exact multiples of 5
+            SkillCard::Thorns => {
+                format!(
+                    "Thorns {}%",
+                    (THORNS_MAGNITUDE[owned.rarity.index()] * 100.0).round() as i32
+                )
+            }
+            #[allow(clippy::cast_possible_truncation, clippy::cast_precision_loss)] // percentage values are small, exact multiples of 5
+            SkillCard::Lifesteal => {
+                format!(
+                    "Lifesteal {}%",
+                    (LIFESTEAL_MAGNITUDE[owned.rarity.index()] * 100.0).round() as i32
+                )
+            }
         };
+        *visibility = Visibility::Visible;
+    }
+
+    for (panel, mut sprite, mut visibility) in &mut panel_query {
+        let Some(owned) = level.state.owned_skills.iter().find(|o| o.skill == panel.0) else {
+            *visibility = Visibility::Hidden;
+            continue;
+        };
+        sprite.color = rarity_color(owned.rarity).with_alpha(0.3);
         *visibility = Visibility::Visible;
     }
 }
@@ -285,7 +336,7 @@ pub(crate) fn tick_damage_flash(
         let color = if finished {
             flash.base_color
         } else {
-            FLASH_COLOR
+            flash.flash_color
         };
         if let Some(mut text_color) = text_color {
             text_color.0 = color;
@@ -299,7 +350,7 @@ pub(crate) fn tick_damage_flash(
     }
 }
 
-/// Drifts each floating damage number upward and fades it out over its
+/// Drifts each floating text number upward and fades it out over its
 /// lifetime, despawning it once the timer elapses.
 #[allow(clippy::needless_pass_by_value)] // Bevy systems require Res<T> by value, not &Res<T>
 pub(crate) fn animate_floating_damage_text(
@@ -323,18 +374,19 @@ pub(crate) fn animate_floating_damage_text(
             continue;
         }
         transform.translation.y += RISE_SPEED * time.delta_secs();
-        color.0 = DAMAGE_TEXT_COLOR.with_alpha(floating.timer.fraction_remaining());
+        color.0 = floating.base_color.with_alpha(floating.timer.fraction_remaining());
     }
 }
 
 /// Claims a hidden slot from the pre-spawned `FLOATING_TEXT_CAP` pool of
-/// `FloatingDamageText` entities and shows a "-{amount}" number just above
-/// `origin`, instead of spawning a brand-new entity per hit. If every slot is
+/// `FloatingDamageText` entities and shows `text` (already formatted, e.g.
+/// `"-{amount}"` or `"+{amount}"`) tinted `color`, just above `origin` +
+/// `offset`, instead of spawning a brand-new entity per hit. If every slot is
 /// already in use (more simultaneous hits than `FLOATING_TEXT_CAP` in one
 /// turn — cannot happen today since the pool is sized for exactly that many),
-/// this hit's number is silently skipped rather than growing the pool.
+/// this number is silently skipped rather than growing the pool.
 #[allow(clippy::type_complexity)] // Bevy query filters read clearest inline here
-pub(crate) fn spawn_floating_damage_text(
+pub(crate) fn spawn_floating_text(
     query: &mut Query<(
         &mut Text2d,
         &mut TextColor,
@@ -343,17 +395,82 @@ pub(crate) fn spawn_floating_damage_text(
         &mut Visibility,
     )>,
     origin: Vec3,
-    amount: i32,
+    offset: Vec3,
+    text: &str,
+    color: Color,
 ) {
-    for (mut text, mut color, mut transform, mut floating, mut visibility) in query.iter_mut() {
+    for (mut text2d, mut text_color, mut transform, mut floating, mut visibility) in
+        query.iter_mut()
+    {
         if *visibility != Visibility::Hidden {
             continue;
         }
-        text.0 = format!("-{amount}");
-        color.0 = DAMAGE_TEXT_COLOR;
+        text2d.0 = text.to_string();
+        text_color.0 = color;
         // z = 2.0 keeps the number in front of both the glyphs and HP bars.
-        transform.translation = origin + Vec3::new(0.0, HP_BAR_Y_OFFSET, 2.0);
+        transform.translation = origin + Vec3::new(0.0, HP_BAR_Y_OFFSET, 2.0) + offset;
         floating.timer = Timer::from_seconds(DAMAGE_TEXT_DURATION, TimerMode::Once);
+        floating.base_color = color;
+        *visibility = Visibility::Visible;
+        return;
+    }
+}
+
+/// Ticks every active `SkillEffectFx` slot, fading it out over its lifetime
+/// and hiding it once finished — the shared beam/trail effect for Ranged
+/// Attack and Dash, mirroring `animate_floating_damage_text`'s shape.
+#[allow(clippy::needless_pass_by_value)] // Bevy systems require Res<T> by value, not &Res<T>
+pub(crate) fn tick_skill_effect_fx(
+    time: Res<Time>,
+    mut query: Query<(&mut SkillEffectFx, &mut Sprite, &mut Visibility)>,
+) {
+    for (mut fx, mut sprite, mut visibility) in &mut query {
+        if *visibility == Visibility::Hidden {
+            continue;
+        }
+        fx.timer.tick(time.delta());
+        if fx.timer.finished() {
+            *visibility = Visibility::Hidden;
+            continue;
+        }
+        sprite.color = fx.base_color.with_alpha(fx.timer.fraction_remaining());
+    }
+}
+
+/// Claims a hidden slot from the pre-spawned `SKILL_FX_CAP` pool and shows an
+/// axis-aligned beam/trail sprite spanning `start`..`end` (never diagonal —
+/// `Direction` only ever produces axis-aligned segments, so no rotation is
+/// needed). A no-op if `start == end` (nothing to show, e.g. Ranged Attack
+/// blocked on its very first tile).
+pub(crate) fn spawn_skill_effect_fx<F: bevy::ecs::query::QueryFilter>(
+    query: &mut Query<(&mut SkillEffectFx, &mut Sprite, &mut Transform, &mut Visibility), F>,
+    start: Vec3,
+    end: Vec3,
+    thickness: f32,
+    color: Color,
+    duration: f32,
+) {
+    let delta = end - start;
+    let length = delta.x.abs().max(delta.y.abs());
+    if length <= f32::EPSILON {
+        return;
+    }
+    let size = if delta.x.abs() >= delta.y.abs() {
+        Vec2::new(length, thickness)
+    } else {
+        Vec2::new(thickness, length)
+    };
+    let midpoint = start + delta / 2.0;
+
+    for (mut fx, mut sprite, mut transform, mut visibility) in query.iter_mut() {
+        if *visibility != Visibility::Hidden {
+            continue;
+        }
+        sprite.color = color;
+        sprite.custom_size = Some(size);
+        transform.translation = midpoint.with_z(1.5);
+        fx.timer = Timer::from_seconds(duration, TimerMode::Once);
+        fx.base_color = color;
         *visibility = Visibility::Visible;
         return;
     }

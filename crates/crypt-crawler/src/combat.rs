@@ -73,6 +73,7 @@ fn apply_player_attack_on_enemy(
     state: &GameState,
     enemy: &mut Enemy,
     player_hp: &mut i32,
+    player_healed: &mut i32,
     rng: &mut impl Rng,
 ) {
     enemy.damage_taken = resolve_attack(
@@ -84,7 +85,9 @@ fn apply_player_attack_on_enemy(
     );
     if let Some(rarity) = owned_skill_rarity(&state.owned_skills, SkillCard::Lifesteal) {
         let healed = scale_damage(enemy.damage_taken, LIFESTEAL_MAGNITUDE[rarity.index()]);
+        let before = *player_hp;
         *player_hp = (*player_hp + healed).min(state.player_max_hp);
+        *player_healed += *player_hp - before;
     }
 }
 
@@ -186,7 +189,7 @@ fn resolve_turn(state: &GameState, direction: Direction, rng: &mut impl Rng) -> 
         .iter_mut()
         .find(|enemy| enemy.hp > 0 && enemy.position == candidate)
     {
-        apply_player_attack_on_enemy(state, enemy, &mut next.player_hp, rng);
+        apply_player_attack_on_enemy(state, enemy, &mut next.player_hp, &mut next.player_healed, rng);
     } else if state.is_walkable(candidate) {
         next.player = candidate;
     }
@@ -267,6 +270,7 @@ fn apply_ranged_attack(
     let (dx, dy) = direction.delta();
     let range = RANGED_ATTACK_RANGE[rarity.index()];
     let mut pos = state.player;
+    let mut traveled = state.player;
     for _ in 0..range {
         pos = Position {
             x: pos.x + dx,
@@ -275,14 +279,19 @@ fn apply_ranged_attack(
         if !state.is_walkable(pos) {
             break;
         }
+        traveled = pos;
         if let Some(enemy) = next
             .enemies
             .iter_mut()
             .find(|enemy| enemy.hp > 0 && enemy.position == pos)
         {
-            apply_player_attack_on_enemy(state, enemy, &mut next.player_hp, rng);
+            apply_player_attack_on_enemy(state, enemy, &mut next.player_hp, &mut next.player_healed, rng);
+            next.ranged_attack_target = Some(pos);
             return;
         }
+    }
+    if traveled != state.player {
+        next.ranged_attack_target = Some(traveled);
     }
 }
 
@@ -298,6 +307,7 @@ fn apply_ranged_attack(
 fn apply_dash(next: &mut GameState, direction: Direction, rarity: RarityTier) {
     let (dx, dy) = direction.delta();
     let mut distance_remaining = DASH_DISTANCE[rarity.index()];
+    let from = next.player;
     let mut pos = next.player;
     while distance_remaining > 0 {
         let candidate = Position {
@@ -327,6 +337,7 @@ fn apply_dash(next: &mut GameState, direction: Direction, rarity: RarityTier) {
         distance_remaining -= 1;
     }
     next.player = pos;
+    next.dash_trail = Some((from, pos));
 }
 
 /// Runs the enemy phase and end-of-turn checks shared by every turn
@@ -359,6 +370,7 @@ fn resolve_enemy_phase_and_end_of_turn(
                 // carry damage_taken from the player's own bump-attack
                 // earlier this same turn.
                 next.enemies[i].damage_taken += reflected;
+                next.thorns_triggered.push((i, reflected));
             }
         } else if next.is_walkable(enemy_move)
             && !next
@@ -419,6 +431,10 @@ mod tests {
             depth: 1,
             owned_skills: Vec::new(),
             active_skill_cooldowns: Vec::new(),
+            ranged_attack_target: None,
+            dash_trail: None,
+            player_healed: 0,
+            thorns_triggered: Vec::new(),
         }
     }
 
@@ -474,6 +490,10 @@ mod tests {
             depth: 1,
             owned_skills: Vec::new(),
             active_skill_cooldowns: Vec::new(),
+            ranged_attack_target: None,
+            dash_trail: None,
+            player_healed: 0,
+            thorns_triggered: Vec::new(),
         };
         let before = state.player;
         let mut rng = StdRng::seed_from_u64(0);
@@ -507,6 +527,10 @@ mod tests {
             depth: 1,
             owned_skills: Vec::new(),
             active_skill_cooldowns: Vec::new(),
+            ranged_attack_target: None,
+            dash_trail: None,
+            player_healed: 0,
+            thorns_triggered: Vec::new(),
         };
         for direction in [
             Direction::Up,
@@ -704,6 +728,10 @@ mod tests {
             depth: 1,
             owned_skills: Vec::new(),
             active_skill_cooldowns: Vec::new(),
+            ranged_attack_target: None,
+            dash_trail: None,
+            player_healed: 0,
+            thorns_triggered: Vec::new(),
         };
         let seed = (0..1000u64)
             .find(|&seed| {
@@ -747,6 +775,10 @@ mod tests {
             depth: 1,
             owned_skills: Vec::new(),
             active_skill_cooldowns: Vec::new(),
+            ranged_attack_target: None,
+            dash_trail: None,
+            player_healed: 0,
+            thorns_triggered: Vec::new(),
         }
     }
 
@@ -793,6 +825,10 @@ mod tests {
             depth: 1,
             owned_skills: Vec::new(),
             active_skill_cooldowns: Vec::new(),
+            ranged_attack_target: None,
+            dash_trail: None,
+            player_healed: 0,
+            thorns_triggered: Vec::new(),
         };
         let seed = (0..1000u64)
             .find(|&seed| {
@@ -841,6 +877,10 @@ mod tests {
             depth: 1,
             owned_skills: Vec::new(),
             active_skill_cooldowns: Vec::new(),
+            ranged_attack_target: None,
+            dash_trail: None,
+            player_healed: 0,
+            thorns_triggered: Vec::new(),
         };
         let mut rng = StdRng::seed_from_u64(0);
         let next = step(&state, PlayerAction::Move(Direction::Left), &mut rng);
@@ -924,6 +964,10 @@ mod tests {
             depth: 1,
             owned_skills: Vec::new(),
             active_skill_cooldowns: Vec::new(),
+            ranged_attack_target: None,
+            dash_trail: None,
+            player_healed: 0,
+            thorns_triggered: Vec::new(),
         };
         let mut both_hit_in_one_turn = false;
         for seed in 0..2000u64 {
@@ -981,6 +1025,10 @@ mod tests {
             depth: 1,
             owned_skills: Vec::new(),
             active_skill_cooldowns: Vec::new(),
+            ranged_attack_target: None,
+            dash_trail: None,
+            player_healed: 0,
+            thorns_triggered: Vec::new(),
         };
         // Player can't move (blocked by the wall boundary above), isolating
         // the enemy chase phase from any player-movement side effect.
@@ -1026,6 +1074,19 @@ mod tests {
             next.enemies[0].damage_taken, expected_reflected,
             "reflected damage must be reported as damage_taken too, so the enemy's hit-feedback (flash/floating number) fires"
         );
+        assert_eq!(
+            next.thorns_triggered,
+            vec![(0, expected_reflected)],
+            "thorns_triggered must record which enemy was reflected onto, and how much"
+        );
+    }
+
+    #[test]
+    fn thorns_triggered_is_empty_on_a_turn_with_no_reflection() {
+        let state = corridor_state();
+        let mut rng = StdRng::seed_from_u64(0);
+        let next = step(&state, PlayerAction::Move(Direction::Left), &mut rng);
+        assert!(next.thorns_triggered.is_empty());
     }
 
     #[test]
@@ -1054,6 +1115,10 @@ mod tests {
         assert_eq!(next.enemies[0].hp, 0);
         let expected_heal = scale_damage(10, LIFESTEAL_MAGNITUDE[RarityTier::Rare.index()]);
         assert_eq!(next.player_hp, (5 + expected_heal).min(PLAYER_STARTING_HP));
+        assert_eq!(
+            next.player_healed, expected_heal,
+            "player_healed must report the actual HP gained this turn"
+        );
 
         // Now with the player already near full HP, healing must not exceed max_hp.
         let mut near_full = state;
@@ -1061,6 +1126,18 @@ mod tests {
         let mut rng = StdRng::seed_from_u64(0);
         let capped = step(&near_full, PlayerAction::Move(Direction::Right), &mut rng);
         assert_eq!(capped.player_hp, PLAYER_STARTING_HP);
+        assert_eq!(
+            capped.player_healed, 1,
+            "player_healed must be clamped to the actual HP gained, not the raw lifesteal percentage, when close to max_hp"
+        );
+    }
+
+    #[test]
+    fn player_healed_is_zero_on_a_turn_with_no_lifesteal() {
+        let state = corridor_state();
+        let mut rng = StdRng::seed_from_u64(0);
+        let next = step(&state, PlayerAction::Move(Direction::Left), &mut rng);
+        assert_eq!(next.player_healed, 0);
     }
 
     /// `corridor_state()` with the enemy owning a `RangedAttack`/`Dash` slot
@@ -1093,6 +1170,11 @@ mod tests {
         );
         assert_eq!(next.enemies[0].damage_taken, 7);
         assert_eq!(next.enemies[0].hp, 93);
+        assert_eq!(
+            next.ranged_attack_target,
+            Some(state.enemies[0].position),
+            "ranged_attack_target must report the hit enemy's tile"
+        );
     }
 
     #[test]
@@ -1117,6 +1199,11 @@ mod tests {
         assert_eq!(next.enemies[0].hp, 100);
         assert_eq!(next.enemies[0].damage_taken, 0);
         assert_eq!(next.player, state.player);
+        assert_eq!(
+            next.ranged_attack_target,
+            Some(Position { x: 4, y: 0 }),
+            "a miss must still report the furthest tile the beam reached, for its travel animation"
+        );
     }
 
     #[test]
@@ -1186,6 +1273,10 @@ mod tests {
         );
         assert_eq!(next.enemies[0].hp, 100);
         assert_eq!(next.enemies[0].damage_taken, 0);
+        assert_eq!(
+            next.ranged_attack_target, None,
+            "a beam blocked by a wall on its very first tile has nowhere to travel, so no animation should fire"
+        );
     }
 
     #[test]
@@ -1333,6 +1424,11 @@ mod tests {
                 &mut rng,
             );
             assert_eq!(next.player.x, 1 + DASH_DISTANCE[rarity.index()]);
+            assert_eq!(
+                next.dash_trail,
+                Some((Position { x: 1, y: 0 }, next.player)),
+                "dash_trail must report the pre/post-dash positions for rarity {rarity:?}"
+            );
         }
     }
 

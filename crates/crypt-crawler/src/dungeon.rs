@@ -251,6 +251,10 @@ fn generate_dungeon(
         depth,
         owned_skills,
         active_skill_cooldowns,
+        ranged_attack_target: None,
+        dash_trail: None,
+        player_healed: 0,
+        thorns_triggered: Vec::new(),
     }
 }
 

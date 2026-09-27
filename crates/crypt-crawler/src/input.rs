@@ -2,21 +2,106 @@ use bevy::prelude::*;
 
 use crate::combat::{Direction, PlayerAction, step};
 use crate::components::{
-    ArmedSkill, DamageFlash, ENEMY_GLYPH_COLOR, ENEMY_HP_FG_COLOR, EnemyGlyph, EnemyHpBarFg,
-    EnemyId, FLASH_DURATION, FloatingDamageText, Level, PLAYER_GLYPH_COLOR, PLAYER_HP_FG_COLOR,
-    PlayerGlyph, PlayerHpBarFg,
+    ArmedSkill, DAMAGE_TEXT_COLOR, DASH_TRAIL_COLOR, DASH_TRAIL_DURATION, DASH_TRAIL_THICKNESS,
+    DamageFlash, ENEMY_GLYPH_COLOR, ENEMY_HP_FG_COLOR, EnemyGlyph, EnemyHpBarFg, EnemyId,
+    FLASH_COLOR, FLASH_DURATION, FloatingDamageText, HEAL_TEXT_COLOR, Level, PLAYER_GLYPH_COLOR,
+    PLAYER_HP_FG_COLOR, PlayerGlyph, PlayerHpBarFg, RANGED_BEAM_COLOR, RANGED_BEAM_DURATION,
+    RANGED_BEAM_THICKNESS, SkillEffectFx, THORNS_TEXT_COLOR, TILE_SIZE,
 };
 use crate::dungeon::{generate_level, generate_next_level};
-use crate::game::Status;
+use crate::game::{GameState, Position, Status};
 use crate::render::tile_translation;
 use crate::rewards::SkillCard;
-use crate::sync::spawn_floating_damage_text;
+use crate::sync::{spawn_floating_text, spawn_skill_effect_fx};
 
-fn flash(commands: &mut Commands, entity: Entity, base_color: Color) {
+fn flash(commands: &mut Commands, entity: Entity, base_color: Color, flash_color: Color) {
     commands.entity(entity).insert(DamageFlash {
         timer: Timer::from_seconds(FLASH_DURATION, TimerMode::Once),
         base_color,
+        flash_color,
     });
+}
+
+/// Lifesteal/Thorns feedback: a distinct green "+N" heal number (plus a
+/// green HP-bar pulse) and/or an orange reflected-damage number, offset from
+/// the generic hit-feedback so both read clearly even if they land the same
+/// turn as a normal attack.
+#[allow(clippy::type_complexity)] // Bevy query filters read clearest inline here
+fn spawn_passive_skill_fx(
+    commands: &mut Commands,
+    player_hp_fg: &Query<Entity, With<PlayerHpBarFg>>,
+    floating_text: &mut Query<(
+        &mut Text2d,
+        &mut TextColor,
+        &mut Transform,
+        &mut FloatingDamageText,
+        &mut Visibility,
+    )>,
+    next: &GameState,
+) {
+    if next.player_healed > 0 {
+        if let Ok(entity) = player_hp_fg.single() {
+            flash(commands, entity, PLAYER_HP_FG_COLOR, HEAL_TEXT_COLOR);
+        }
+        spawn_floating_text(
+            floating_text,
+            tile_translation(next.player.x, next.player.y, next),
+            Vec3::new(TILE_SIZE * 0.4, 0.0, 0.0),
+            &format!("+{}", next.player_healed),
+            HEAL_TEXT_COLOR,
+        );
+    }
+
+    for (idx, amount) in &next.thorns_triggered {
+        if *amount <= 0 {
+            continue;
+        }
+        let Some(enemy) = next.enemies.get(*idx) else {
+            continue;
+        };
+        spawn_floating_text(
+            floating_text,
+            tile_translation(enemy.position.x, enemy.position.y, next),
+            Vec3::new(TILE_SIZE * 0.4, 0.0, 0.0),
+            &format!("-{amount}"),
+            THORNS_TEXT_COLOR,
+        );
+    }
+}
+
+/// Ranged Attack/Dash feedback: an axis-aligned beam/trail effect between the
+/// pre-turn player position and wherever the skill traveled to, driven off
+/// `GameState::ranged_attack_target`/`dash_trail` (see `combat.rs`).
+#[allow(clippy::type_complexity)] // Bevy query filters read clearest inline here
+fn spawn_active_skill_fx(
+    skill_fx: &mut Query<
+        (&mut SkillEffectFx, &mut Sprite, &mut Transform, &mut Visibility),
+        Without<FloatingDamageText>,
+    >,
+    pre_turn_player: Position,
+    next: &GameState,
+) {
+    if let Some(target) = next.ranged_attack_target {
+        spawn_skill_effect_fx(
+            skill_fx,
+            tile_translation(pre_turn_player.x, pre_turn_player.y, next),
+            tile_translation(target.x, target.y, next),
+            RANGED_BEAM_THICKNESS,
+            RANGED_BEAM_COLOR,
+            RANGED_BEAM_DURATION,
+        );
+    }
+
+    if let Some((from, to)) = next.dash_trail {
+        spawn_skill_effect_fx(
+            skill_fx,
+            tile_translation(from.x, from.y, next),
+            tile_translation(to.x, to.y, next),
+            DASH_TRAIL_THICKNESS,
+            DASH_TRAIL_COLOR,
+            DASH_TRAIL_DURATION,
+        );
+    }
 }
 
 #[allow(clippy::needless_pass_by_value)] // Bevy systems require Res<T> by value, not &Res<T>
@@ -38,6 +123,10 @@ pub(crate) fn handle_input(
         &mut FloatingDamageText,
         &mut Visibility,
     )>,
+    mut skill_fx: Query<
+        (&mut SkillEffectFx, &mut Sprite, &mut Transform, &mut Visibility),
+        Without<FloatingDamageText>,
+    >,
 ) {
     if level.state.status != Status::Playing {
         armed.0 = None;
@@ -91,15 +180,17 @@ pub(crate) fn handle_input(
         // enemy's glyph is about to be hidden.
         if next.player_damage_taken > 0 {
             if let Ok(entity) = player_glyph.single() {
-                flash(&mut commands, entity, PLAYER_GLYPH_COLOR);
+                flash(&mut commands, entity, PLAYER_GLYPH_COLOR, FLASH_COLOR);
             }
             if let Ok(entity) = player_hp_fg.single() {
-                flash(&mut commands, entity, PLAYER_HP_FG_COLOR);
+                flash(&mut commands, entity, PLAYER_HP_FG_COLOR, FLASH_COLOR);
             }
-            spawn_floating_damage_text(
+            spawn_floating_text(
                 &mut floating_text,
                 tile_translation(next.player.x, next.player.y, &next),
-                next.player_damage_taken,
+                Vec3::ZERO,
+                &format!("-{}", next.player_damage_taken),
+                DAMAGE_TEXT_COLOR,
             );
         }
 
@@ -108,17 +199,22 @@ pub(crate) fn handle_input(
                 continue;
             }
             if let Some((_, entity)) = enemy_glyph.iter().find(|(id, _)| id.0 == idx) {
-                flash(&mut commands, entity, ENEMY_GLYPH_COLOR);
+                flash(&mut commands, entity, ENEMY_GLYPH_COLOR, FLASH_COLOR);
             }
             if let Some((_, entity)) = enemy_hp_fg.iter().find(|(id, _)| id.0 == idx) {
-                flash(&mut commands, entity, ENEMY_HP_FG_COLOR);
+                flash(&mut commands, entity, ENEMY_HP_FG_COLOR, FLASH_COLOR);
             }
-            spawn_floating_damage_text(
+            spawn_floating_text(
                 &mut floating_text,
                 tile_translation(enemy.position.x, enemy.position.y, &next),
-                enemy.damage_taken,
+                Vec3::ZERO,
+                &format!("-{}", enemy.damage_taken),
+                DAMAGE_TEXT_COLOR,
             );
         }
+
+        spawn_passive_skill_fx(&mut commands, &player_hp_fg, &mut floating_text, &next);
+        spawn_active_skill_fx(&mut skill_fx, level.state.player, &next);
 
         level.state = next;
     }

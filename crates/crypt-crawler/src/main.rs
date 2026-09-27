@@ -13,13 +13,13 @@ use components::{ArmedSkill, Level};
 use dungeon::generate_level;
 use input::{handle_input, handle_restart_input, handle_reward_input};
 use spawn::{
-    spawn_active_skill_hud, spawn_camera, spawn_floating_text_pool, spawn_hud, spawn_level,
-    spawn_restart_screen, spawn_reward_screen,
+    spawn_camera, spawn_floating_text_pool, spawn_hud, spawn_level, spawn_owned_skill_hud,
+    spawn_restart_screen, spawn_reward_screen, spawn_skill_fx_pool,
 };
 use sync::{
-    animate_floating_damage_text, sync_active_skill_hud, sync_depth_hud, sync_enemy_glyph,
-    sync_enemy_hp_bar, sync_player_glyph, sync_player_hp_bar, sync_restart_screen,
-    sync_reward_screen, sync_tile_glyphs, tick_damage_flash,
+    animate_floating_damage_text, sync_depth_hud, sync_enemy_glyph, sync_enemy_hp_bar,
+    sync_owned_skill_hud, sync_player_glyph, sync_player_hp_bar, sync_restart_screen,
+    sync_reward_screen, sync_tile_glyphs, tick_damage_flash, tick_skill_effect_fx,
 };
 
 fn main() {
@@ -62,8 +62,9 @@ fn main() {
                 spawn_restart_screen,
                 spawn_reward_screen,
                 spawn_hud,
-                spawn_active_skill_hud,
+                spawn_owned_skill_hud,
                 spawn_floating_text_pool,
+                spawn_skill_fx_pool,
             ),
         )
         .add_systems(
@@ -80,13 +81,20 @@ fn main() {
                 sync_restart_screen,
                 sync_reward_screen,
                 sync_depth_hud,
-                sync_active_skill_hud,
+                sync_owned_skill_hud,
             )
                 .chain(),
         )
         // Deliberately outside the chain above: those systems only do work on
-        // a state change, whereas these two must advance their timers on
-        // every frame.
-        .add_systems(Update, (tick_damage_flash, animate_floating_damage_text))
+        // a state change, whereas these must advance their timers on every
+        // frame.
+        .add_systems(
+            Update,
+            (
+                tick_damage_flash,
+                animate_floating_damage_text,
+                tick_skill_effect_fx,
+            ),
+        )
         .run();
 }

@@ -1,12 +1,15 @@
 use bevy::prelude::*;
 
 use crate::components::{
-    ActiveSkillHud, DAMAGE_TEXT_COLOR, DAMAGE_TEXT_DURATION, DAMAGE_TEXT_FONT_SIZE, DepthHud,
-    ENEMY_GLYPH_COLOR, ENEMY_HP_FG_COLOR, EnemyGlyph, EnemyHpBarBg, EnemyHpBarFg, EnemyId,
-    FLOATING_TEXT_CAP, FloatingDamageText, HP_BAR_HEIGHT, HP_BAR_WIDTH, HP_BAR_Y_OFFSET, Level,
-    PLAYER_GLYPH_COLOR, PLAYER_HP_FG_COLOR, PlayerGlyph, PlayerHpBarBg, PlayerHpBarFg,
-    REWARD_CARD_HEADER_OFFSET, REWARD_CARD_LINE_HEIGHT, RestartScreenGlyph, RewardCardGlyph,
-    TILE_SIZE, TileGlyph,
+    DAMAGE_TEXT_COLOR, DAMAGE_TEXT_DURATION, DAMAGE_TEXT_FONT_SIZE, DepthHud, ENEMY_GLYPH_COLOR,
+    ENEMY_HP_FG_COLOR, EnemyGlyph, EnemyHpBarBg, EnemyHpBarFg, EnemyId, FLOATING_TEXT_CAP,
+    FloatingDamageText, HP_BAR_HEIGHT, HP_BAR_WIDTH, HP_BAR_Y_OFFSET, Level,
+    OWNED_SKILL_HUD_LINE_HEIGHT, OWNED_SKILL_HUD_PANEL_HEIGHT, OWNED_SKILL_HUD_PANEL_WIDTH,
+    OwnedSkillHud, OwnedSkillHudPanel, PLAYER_GLYPH_COLOR, PLAYER_HP_FG_COLOR, PlayerGlyph,
+    PlayerHpBarBg, PlayerHpBarFg, REWARD_CARD_HEADER_OFFSET, REWARD_CARD_LINE_HEIGHT,
+    REWARD_CARD_PANEL_BORDER_COLOR, REWARD_CARD_PANEL_BORDER_INSET, REWARD_CARD_PANEL_HEIGHT,
+    REWARD_CARD_PANEL_WIDTH, RestartScreenGlyph, RewardCardGlyph, RewardCardPanelBorder,
+    RewardCardPanelFill, SKILL_FX_CAP, SkillEffectFx, TILE_SIZE, TileGlyph,
 };
 use crate::game::{ENEMY_CAP, GRID_HEIGHT, GRID_WIDTH, STARTING_DEPTH};
 use crate::render::{hp_bar_translation, tile_glyph_and_color, tile_translation};
@@ -134,15 +137,35 @@ pub(crate) fn spawn_hud(mut commands: Commands) {
     ));
 }
 
-/// Pre-spawns one status line per possible active skill, below `DepthHud`,
-/// hidden until that skill is owned — mirroring `RewardCardGlyph`'s
-/// fixed-pool-of-hidden-lines pattern.
+/// Pre-spawns one status line + rarity-tinted panel per possible owned skill
+/// (active and passive — `SkillCard::ALL`), below `DepthHud`, hidden until
+/// that skill is owned — mirroring `RewardCardGlyph`'s
+/// fixed-pool-of-hidden-lines pattern. This is the persistent "skills you've
+/// picked" row the reward-card panels (see `spawn_reward_screen`) feed into.
 #[allow(clippy::cast_precision_loss)] // grid coords / small loop index, far below f32's 24-bit mantissa
-pub(crate) fn spawn_active_skill_hud(mut commands: Commands) {
-    for (i, skill) in [SkillCard::RangedAttack, SkillCard::Dash]
-        .into_iter()
-        .enumerate()
-    {
+pub(crate) fn spawn_owned_skill_hud(mut commands: Commands) {
+    let origin_x = -(GRID_WIDTH as f32) * TILE_SIZE / 2.0;
+    for (i, skill) in SkillCard::ALL.into_iter().enumerate() {
+        let y = (GRID_HEIGHT as f32) * TILE_SIZE / 2.0 - OWNED_SKILL_HUD_LINE_HEIGHT * i as f32;
+
+        commands.spawn((
+            Sprite {
+                color: Color::NONE,
+                custom_size: Some(Vec2::new(
+                    OWNED_SKILL_HUD_PANEL_WIDTH,
+                    OWNED_SKILL_HUD_PANEL_HEIGHT,
+                )),
+                ..default()
+            },
+            Transform::from_translation(Vec3::new(
+                origin_x + OWNED_SKILL_HUD_PANEL_WIDTH / 2.0,
+                y,
+                4.0,
+            )),
+            Visibility::Hidden,
+            OwnedSkillHudPanel(skill),
+        ));
+
         commands.spawn((
             Text2d::new(""),
             TextFont {
@@ -150,13 +173,9 @@ pub(crate) fn spawn_active_skill_hud(mut commands: Commands) {
                 ..default()
             },
             TextColor(Color::WHITE),
-            Transform::from_translation(Vec3::new(
-                -(GRID_WIDTH as f32) * TILE_SIZE / 2.0,
-                (GRID_HEIGHT as f32) * TILE_SIZE / 2.0 - TILE_SIZE * i as f32,
-                10.0,
-            )),
+            Transform::from_translation(Vec3::new(origin_x, y, 5.0)),
             Visibility::Hidden,
-            ActiveSkillHud(skill),
+            OwnedSkillHud(skill),
         ));
     }
 }
@@ -175,12 +194,39 @@ pub(crate) fn spawn_restart_screen(mut commands: Commands) {
     ));
 }
 
-/// Pre-spawns the fixed 3-slot pool of reward-card choice lines, hidden until
-/// `Status::ChoosingReward`, mirroring `spawn_restart_screen`'s pattern.
+/// Pre-spawns the fixed 3-slot pool of reward-card choice lines plus their
+/// backing border/fill panels, hidden until `Status::ChoosingReward`,
+/// mirroring `spawn_restart_screen`'s pattern.
 pub(crate) fn spawn_reward_screen(mut commands: Commands) {
     for i in 0..3usize {
         #[allow(clippy::cast_precision_loss)] // i is at most 2
         let y = -REWARD_CARD_HEADER_OFFSET - REWARD_CARD_LINE_HEIGHT * i as f32;
+
+        commands.spawn((
+            Sprite {
+                color: REWARD_CARD_PANEL_BORDER_COLOR,
+                custom_size: Some(Vec2::new(REWARD_CARD_PANEL_WIDTH, REWARD_CARD_PANEL_HEIGHT)),
+                ..default()
+            },
+            Transform::from_translation(Vec3::new(0.0, y, 5.0)),
+            Visibility::Hidden,
+            RewardCardPanelBorder(i),
+        ));
+
+        commands.spawn((
+            Sprite {
+                color: Color::NONE,
+                custom_size: Some(Vec2::new(
+                    REWARD_CARD_PANEL_WIDTH - REWARD_CARD_PANEL_BORDER_INSET * 2.0,
+                    REWARD_CARD_PANEL_HEIGHT - REWARD_CARD_PANEL_BORDER_INSET * 2.0,
+                )),
+                ..default()
+            },
+            Transform::from_translation(Vec3::new(0.0, y, 5.1)),
+            Visibility::Hidden,
+            RewardCardPanelFill(i),
+        ));
+
         commands.spawn((
             Text2d::new(""),
             TextFont {
@@ -211,6 +257,26 @@ pub(crate) fn spawn_floating_text_pool(mut commands: Commands) {
             Visibility::Hidden,
             FloatingDamageText {
                 timer: Timer::from_seconds(DAMAGE_TEXT_DURATION, TimerMode::Once),
+                base_color: DAMAGE_TEXT_COLOR,
+            },
+        ));
+    }
+}
+
+/// Pre-spawns the fixed `SKILL_FX_CAP` pool of `SkillEffectFx` beam/trail
+/// entities, all hidden — see `sync::spawn_skill_effect_fx`.
+pub(crate) fn spawn_skill_fx_pool(mut commands: Commands) {
+    for _ in 0..SKILL_FX_CAP {
+        commands.spawn((
+            Sprite {
+                color: Color::NONE,
+                ..default()
+            },
+            Transform::default(),
+            Visibility::Hidden,
+            SkillEffectFx {
+                timer: Timer::from_seconds(1.0, TimerMode::Once),
+                base_color: Color::NONE,
             },
         ));
     }

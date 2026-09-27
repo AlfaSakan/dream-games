@@ -123,7 +123,7 @@ pub enum SkillCard {
 }
 
 impl SkillCard {
-    const ALL: [SkillCard; 4] = [
+    pub(crate) const ALL: [SkillCard; 4] = [
         SkillCard::Thorns,
         SkillCard::Lifesteal,
         SkillCard::RangedAttack,
@@ -363,6 +363,10 @@ mod tests {
             depth: 1,
             owned_skills: Vec::new(),
             active_skill_cooldowns: Vec::new(),
+            ranged_attack_target: None,
+            dash_trail: None,
+            player_healed: 0,
+            thorns_triggered: Vec::new(),
         }
     }
 
