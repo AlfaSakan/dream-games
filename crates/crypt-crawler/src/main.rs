@@ -2,8 +2,8 @@ mod game;
 
 use bevy::prelude::*;
 use game::{
-    Direction, ENEMY_CAP, GameState, PlayerAction, RarityTier, Status, Tile, generate_level,
-    generate_next_level, step,
+    Direction, ENEMY_CAP, GameState, PlayerAction, RarityTier, SkillCard, Status, Tile,
+    generate_level, generate_next_level, step,
 };
 
 const TILE_SIZE: f32 = 24.0;
@@ -84,6 +84,18 @@ const REWARD_CARD_HEADER_OFFSET: f32 = TILE_SIZE * 1.5;
 #[derive(Component)]
 struct DepthHud;
 
+/// UI-only: which owned active skill (if any) is armed, awaiting a
+/// direction key. Not part of `GameState`/pure game logic — arming has no
+/// turn-consuming effect, so it has no representation in `PlayerAction`; see
+/// `PlayerAction::UseSkill`'s doc comment.
+#[derive(Resource, Default)]
+struct ArmedSkill(Option<SkillCard>);
+
+/// One of the fixed active-skill status lines shown once that skill is
+/// owned, tagged with which skill it reports on.
+#[derive(Component)]
+struct ActiveSkillHud(SkillCard);
+
 /// Tints whatever it is attached to (a glyph's `TextColor` or an HP bar's
 /// `Sprite`) with `FLASH_COLOR` for the length of `timer`, then restores
 /// `base_color` and removes itself. Re-inserting it on an entity that is
@@ -119,6 +131,7 @@ fn main() {
             state: generate_level(rand::random()),
             layout_generation: 0,
         })
+        .insert_resource(ArmedSkill::default())
         // `desktop_app()` sets `focused_mode: Reactive`, which stalls the
         // Update schedule (and every Timer-driven animation in it) between
         // input events even while the window is focused and being played —
@@ -151,6 +164,7 @@ fn main() {
                 spawn_restart_screen,
                 spawn_reward_screen,
                 spawn_hud,
+                spawn_active_skill_hud,
                 spawn_floating_text_pool,
             ),
         )
@@ -168,6 +182,7 @@ fn main() {
                 sync_restart_screen,
                 sync_reward_screen,
                 sync_depth_hud,
+                sync_active_skill_hud,
             )
                 .chain(),
         )
@@ -345,6 +360,65 @@ fn sync_depth_hud(level: Res<Level>, mut query: Query<&mut Text2d, With<DepthHud
     text.0 = format!("Depth: {}", level.state.depth);
 }
 
+/// Pre-spawns one status line per possible active skill, below `DepthHud`,
+/// hidden until that skill is owned — mirroring `RewardCardGlyph`'s
+/// fixed-pool-of-hidden-lines pattern.
+#[allow(clippy::cast_precision_loss)] // grid coords / small loop index, far below f32's 24-bit mantissa
+fn spawn_active_skill_hud(mut commands: Commands) {
+    for (i, skill) in [SkillCard::RangedAttack, SkillCard::Dash].into_iter().enumerate() {
+        commands.spawn((
+            Text2d::new(""),
+            TextFont {
+                font_size: TILE_SIZE * 0.6,
+                ..default()
+            },
+            TextColor(Color::WHITE),
+            Transform::from_translation(Vec3::new(
+                -(game::GRID_WIDTH as f32) * TILE_SIZE / 2.0,
+                (game::GRID_HEIGHT as f32) * TILE_SIZE / 2.0 - TILE_SIZE * i as f32,
+                10.0,
+            )),
+            Visibility::Hidden,
+            ActiveSkillHud(skill),
+        ));
+    }
+}
+
+/// Shows "[key] Name: READY" once a skill is owned, or "[key] Name: N" with
+/// the turns remaining while it's on cooldown; hidden until owned.
+#[allow(clippy::needless_pass_by_value)] // Bevy systems require Res<T> by value, not &Res<T>
+fn sync_active_skill_hud(
+    level: Res<Level>,
+    mut query: Query<(&ActiveSkillHud, &mut Text2d, &mut Visibility)>,
+) {
+    if !level.is_changed() {
+        return;
+    }
+    for (hud, mut text, mut visibility) in &mut query {
+        if !level.state.owned_skills.iter().any(|o| o.skill == hud.0) {
+            *visibility = Visibility::Hidden;
+            continue;
+        }
+        let remaining = level
+            .state
+            .active_skill_cooldowns
+            .iter()
+            .find(|(s, _)| *s == hud.0)
+            .map_or(0, |(_, r)| *r);
+        let (key_label, name) = match hud.0 {
+            SkillCard::RangedAttack => ("Q", "Ranged Attack"),
+            SkillCard::Dash => ("E", "Dash"),
+            SkillCard::Thorns | SkillCard::Lifesteal => ("?", ""),
+        };
+        text.0 = if remaining == 0 {
+            format!("[{key_label}] {name}: READY")
+        } else {
+            format!("[{key_label}] {name}: {remaining}")
+        };
+        *visibility = Visibility::Visible;
+    }
+}
+
 fn spawn_restart_screen(mut commands: Commands) {
     commands.spawn((
         Text2d::new(""),
@@ -445,6 +519,7 @@ fn flash(commands: &mut Commands, entity: Entity, base_color: Color) {
 fn handle_input(
     keyboard: Res<ButtonInput<KeyCode>>,
     mut level: ResMut<Level>,
+    mut armed: ResMut<ArmedSkill>,
     mut commands: Commands,
     player_glyph: Query<Entity, With<PlayerGlyph>>,
     enemy_glyph: Query<(&EnemyId, Entity), With<EnemyGlyph>>,
@@ -459,7 +534,28 @@ fn handle_input(
     )>,
 ) {
     if level.state.status != Status::Playing {
+        armed.0 = None;
         return;
+    }
+
+    // Q arms Ranged Attack, E arms Dash. A skill only arms if it's owned and
+    // its cooldown is ready — pressing an arm key otherwise is a no-op. Arm
+    // keys are checked (and consumed) before arrow keys so the same frame's
+    // key press can't also be read as a move.
+    for (key, skill) in [(KeyCode::KeyQ, SkillCard::RangedAttack), (KeyCode::KeyE, SkillCard::Dash)] {
+        if keyboard.just_pressed(key) {
+            let owned = level.state.owned_skills.iter().any(|o| o.skill == skill);
+            let ready = level
+                .state
+                .active_skill_cooldowns
+                .iter()
+                .find(|(s, _)| *s == skill)
+                .is_some_and(|(_, remaining)| *remaining == 0);
+            if owned && ready {
+                armed.0 = Some(skill);
+            }
+            return;
+        }
     }
 
     let direction = if keyboard.just_pressed(KeyCode::ArrowUp) {
@@ -475,11 +571,11 @@ fn handle_input(
     };
 
     if let Some(direction) = direction {
-        let next = step(
-            &level.state,
-            PlayerAction::Move(direction),
-            &mut rand::thread_rng(),
-        );
+        let action = match armed.0.take() {
+            Some(skill) => PlayerAction::UseSkill(skill, direction),
+            None => PlayerAction::Move(direction),
+        };
+        let next = step(&level.state, action, &mut rand::thread_rng());
 
         // Hit feedback is driven off `next`, so damage numbers appear at the
         // post-turn positions — including on a killing blow, where the

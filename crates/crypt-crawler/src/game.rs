@@ -50,6 +50,16 @@ const THORNS_MAGNITUDE: [f64; 4] = [0.15, 0.25, 0.40, 0.60];
 /// Percentage of damage dealt returned to the player as healing, per rarity
 /// — see `SkillCard::Lifesteal`.
 const LIFESTEAL_MAGNITUDE: [f64; 4] = [0.10, 0.20, 0.30, 0.45];
+/// Turns before Ranged Attack/Dash can be reused after use, per rarity —
+/// decreasing with rarity (higher rarity = shorter cooldown).
+const RANGED_ATTACK_COOLDOWN: [u32; 4] = [5, 4, 3, 2];
+const DASH_COOLDOWN: [u32; 4] = [5, 4, 3, 2];
+/// Tiles scanned in the chosen direction for the first living enemy, per
+/// rarity — see `SkillCard::RangedAttack`.
+const RANGED_ATTACK_RANGE: [i32; 4] = [3, 4, 5, 6];
+/// Tiles moved in the chosen direction, stopping at the first wall, per
+/// rarity — see `SkillCard::Dash`.
+const DASH_DISTANCE: [i32; 4] = [2, 2, 3, 3];
 
 /// The depth a fresh run starts at.
 pub const STARTING_DEPTH: u32 = 1;
@@ -93,6 +103,13 @@ pub enum PlayerAction {
     /// `Status::ChoosingReward` — a no-op otherwise, and a no-op for an
     /// out-of-range index.
     PickReward(usize),
+    /// Uses an owned active skill (`SkillCard::RangedAttack`/`Dash`) in
+    /// `Direction`, consuming a turn exactly like `Move` does. A no-op if
+    /// `skill` isn't owned, or if its cooldown hasn't reached zero yet — no
+    /// turn is consumed, no cooldown ticks, and enemies don't act. "Arming"
+    /// which skill a subsequent direction key triggers is Bevy-side input
+    /// state, not represented here — see `main.rs`'s `ArmedSkill` resource.
+    UseSkill(SkillCard, Direction),
 }
 
 /// One of four rarities a `RewardCardOffer` slot independently rolls at offer
@@ -162,10 +179,32 @@ pub enum SkillCard {
     /// Heals the player a rarity-scaled percentage of damage they deal,
     /// capped at max HP — see `LIFESTEAL_MAGNITUDE`.
     Lifesteal,
+    /// Active. Scans the chosen direction up to a rarity-scaled range for
+    /// the first living enemy and resolves an attack against it using the
+    /// player's own damage/hit-chance stats — see `RANGED_ATTACK_RANGE`.
+    /// No effect if no enemy is found in range.
+    RangedAttack,
+    /// Active. Moves the player up to a rarity-scaled distance in the
+    /// chosen direction, stopping at the first wall; passes through the
+    /// first living enemy on the path without dealing or taking damage —
+    /// see `DASH_DISTANCE`.
+    Dash,
 }
 
 impl SkillCard {
-    const ALL: [SkillCard; 2] = [SkillCard::Thorns, SkillCard::Lifesteal];
+    const ALL: [SkillCard; 4] = [
+        SkillCard::Thorns,
+        SkillCard::Lifesteal,
+        SkillCard::RangedAttack,
+        SkillCard::Dash,
+    ];
+
+    /// Whether this is an active (player-triggered, keyed, cooldown-gated)
+    /// skill rather than a passive (always-on) one. Active skills get a
+    /// `GameState::active_skill_cooldowns` entry once owned.
+    fn is_active(self) -> bool {
+        matches!(self, SkillCard::RangedAttack | SkillCard::Dash)
+    }
 }
 
 /// A reward-offer template: either a stacking Stat-Modifier card or a
@@ -214,6 +253,15 @@ impl RewardCardOffer {
             }
             RewardCardTemplate::Skill(SkillCard::Lifesteal) => {
                 format!("Lifesteal ({}%)", (LIFESTEAL_MAGNITUDE[idx] * 100.0).round() as i32)
+            }
+            RewardCardTemplate::Skill(SkillCard::RangedAttack) => {
+                format!(
+                    "Ranged Attack (range {}, cd {})",
+                    RANGED_ATTACK_RANGE[idx], RANGED_ATTACK_COOLDOWN[idx]
+                )
+            }
+            RewardCardTemplate::Skill(SkillCard::Dash) => {
+                format!("Dash (dist {}, cd {})", DASH_DISTANCE[idx], DASH_COOLDOWN[idx])
             }
         }
     }
@@ -310,6 +358,13 @@ pub struct GameState {
     /// `player_hp`; wiped on death/new run (`generate_level`). Once a skill
     /// is owned, `generate_reward_offer` never offers it again this run.
     pub owned_skills: Vec<OwnedSkill>,
+    /// Remaining cooldown (in turns) for each owned active skill, keyed by
+    /// skill. 0 means ready to use. An entry exists iff the matching
+    /// `SkillCard` is both owned and `SkillCard::is_active`; `generate_dungeon`
+    /// derives this from `owned_skills` on every fresh/next level, so
+    /// cooldowns always reset to ready on death and on depth descent, unlike
+    /// `owned_skills` itself which is only wiped on death.
+    pub active_skill_cooldowns: Vec<(SkillCard, u32)>,
 }
 
 impl GameState {
@@ -521,6 +576,12 @@ fn generate_dungeon(
         })
         .collect();
 
+    let active_skill_cooldowns = owned_skills
+        .iter()
+        .filter(|owned| owned.skill.is_active())
+        .map(|owned| (owned.skill, 0u32))
+        .collect();
+
     GameState {
         width,
         height,
@@ -538,6 +599,7 @@ fn generate_dungeon(
         reward_offer: None,
         depth,
         owned_skills,
+        active_skill_cooldowns,
     }
 }
 
@@ -675,6 +737,9 @@ fn apply_reward_pick(state: &GameState, slot: usize) -> GameState {
         }
         RewardCardTemplate::Skill(skill) => {
             next.owned_skills.push(OwnedSkill { skill, rarity: picked.rarity });
+            if skill.is_active() {
+                next.active_skill_cooldowns.push((skill, 0));
+            }
         }
     }
 
@@ -699,6 +764,30 @@ fn resolve_attack(
         damage
     } else {
         0
+    }
+}
+
+/// Resolves the player's attack against `enemy` using the player's own
+/// damage/hit-chance stats, then applies Lifesteal (if owned) to `player_hp`,
+/// capped at `state.player_max_hp`. Shared by the melee bump-attack in
+/// `resolve_turn` and `apply_ranged_attack`, so both attack paths stay in
+/// sync with any future change to on-hit effects.
+fn apply_player_attack_on_enemy(
+    state: &GameState,
+    enemy: &mut Enemy,
+    player_hp: &mut i32,
+    rng: &mut impl Rng,
+) {
+    enemy.damage_taken = resolve_attack(
+        &mut enemy.hp,
+        state.player_min_damage,
+        state.player_max_damage,
+        state.player_hit_chance,
+        rng,
+    );
+    if let Some(rarity) = owned_skill_rarity(&state.owned_skills, SkillCard::Lifesteal) {
+        let healed = scale_damage(enemy.damage_taken, LIFESTEAL_MAGNITUDE[rarity.index()]);
+        *player_hp = (*player_hp + healed).min(state.player_max_hp);
     }
 }
 
@@ -739,19 +828,34 @@ fn step_toward(from: Position, to: Position) -> Position {
 
 /// Dispatches one player action against the current `status`: a `Move`
 /// while `Playing` resolves a full turn (see `resolve_turn`); a `PickReward`
-/// while `ChoosingReward` resolves the offer (see `apply_reward_pick`). Any
-/// other combination — including every action once the run has ended
-/// (`Died`) — is a no-op, returned unchanged aside from resetting the
-/// per-turn flash fields (`player_damage_taken`, `Enemy::damage_taken`).
+/// while `ChoosingReward` resolves the offer (see `apply_reward_pick`); a
+/// `UseSkill` while `Playing` resolves a skill-use turn (see
+/// `resolve_skill_turn`). Any other combination — including every action
+/// once the run has ended (`Died`) — is a no-op, returned unchanged aside
+/// from resetting the per-turn flash fields (`player_damage_taken`,
+/// `Enemy::damage_taken`).
 pub fn step(state: &GameState, action: PlayerAction, rng: &mut impl Rng) -> GameState {
     match (state.status, action) {
         (Status::ChoosingReward, PlayerAction::PickReward(slot)) => apply_reward_pick(state, slot),
         (Status::Playing, PlayerAction::Move(direction)) => resolve_turn(state, direction, rng),
+        (Status::Playing, PlayerAction::UseSkill(skill, direction)) => {
+            resolve_skill_turn(state, skill, direction, rng)
+        }
         _ => {
             let mut unchanged = state.clone();
             reset_flash_fields(&mut unchanged);
             unchanged
         }
+    }
+}
+
+/// Decrements every owned active skill's remaining cooldown by 1, floored at
+/// 0. Called exactly once per resolved turn — from both `resolve_turn` and
+/// `resolve_skill_turn` — so cooldowns tick down regardless of which action
+/// the player took.
+fn tick_active_skill_cooldowns(state: &mut GameState) {
+    for (_, remaining) in &mut state.active_skill_cooldowns {
+        *remaining = remaining.saturating_sub(1);
     }
 }
 
@@ -770,6 +874,7 @@ pub fn step(state: &GameState, action: PlayerAction, rng: &mut impl Rng) -> Game
 fn resolve_turn(state: &GameState, direction: Direction, rng: &mut impl Rng) -> GameState {
     let mut next = state.clone();
     reset_flash_fields(&mut next);
+    tick_active_skill_cooldowns(&mut next);
 
     let (dx, dy) = direction.delta();
     let candidate = Position {
@@ -784,25 +889,154 @@ fn resolve_turn(state: &GameState, direction: Direction, rng: &mut impl Rng) -> 
         .iter_mut()
         .find(|enemy| enemy.hp > 0 && enemy.position == candidate)
     {
-        enemy.damage_taken = resolve_attack(
-            &mut enemy.hp,
-            state.player_min_damage,
-            state.player_max_damage,
-            state.player_hit_chance,
-            rng,
-        );
-        if let Some(rarity) = owned_skill_rarity(&state.owned_skills, SkillCard::Lifesteal) {
-            let healed = scale_damage(enemy.damage_taken, LIFESTEAL_MAGNITUDE[rarity.index()]);
-            next.player_hp = (next.player_hp + healed).min(next.player_max_hp);
-        }
+        apply_player_attack_on_enemy(state, enemy, &mut next.player_hp, rng);
     } else if state.is_walkable(candidate) {
         next.player = candidate;
     }
 
-    // Each living enemy either bump-attacks the player or takes one step
-    // toward them, in vector order. An enemy won't step onto a tile another
-    // living enemy already occupies this turn (checked against the
-    // in-progress `next.enemies`, not the pre-turn snapshot).
+    resolve_enemy_phase_and_end_of_turn(state, &mut next, rng);
+    next
+}
+
+/// Resolves an active-skill-use turn: applies the skill's direct effect
+/// (Ranged Attack's line-scan attack, or Dash's move-with-passthrough),
+/// resets that skill's cooldown to its rarity-scaled value, ticks every
+/// owned active skill's cooldown by 1, then runs the same enemy phase and
+/// end-of-turn checks as a `Move` turn (see `resolve_enemy_phase_and_end_of_turn`).
+///
+/// A no-op — state cloned with flash fields reset, but no cooldown tick and
+/// no enemy phase — if `skill` isn't owned, or if it's still on cooldown:
+/// using a skill before it's ready has no effect at all rather than
+/// double-triggering or wasting the player's turn.
+fn resolve_skill_turn(
+    state: &GameState,
+    skill: SkillCard,
+    direction: Direction,
+    rng: &mut impl Rng,
+) -> GameState {
+    let mut next = state.clone();
+    reset_flash_fields(&mut next);
+
+    let Some(rarity) = owned_skill_rarity(&state.owned_skills, skill) else {
+        return next;
+    };
+    let ready = state
+        .active_skill_cooldowns
+        .iter()
+        .find(|(owned_skill, _)| *owned_skill == skill)
+        .is_some_and(|(_, remaining)| *remaining == 0);
+    if !ready {
+        return next;
+    }
+
+    tick_active_skill_cooldowns(&mut next);
+
+    match skill {
+        SkillCard::RangedAttack => apply_ranged_attack(state, &mut next, direction, rarity, rng),
+        SkillCard::Dash => apply_dash(&mut next, direction, rarity),
+        SkillCard::Thorns | SkillCard::Lifesteal => {
+            unreachable!("passive skills are never armed/used via UseSkill")
+        }
+    }
+
+    if let Some(entry) = next
+        .active_skill_cooldowns
+        .iter_mut()
+        .find(|(owned_skill, _)| *owned_skill == skill)
+    {
+        entry.1 = match skill {
+            SkillCard::RangedAttack => RANGED_ATTACK_COOLDOWN[rarity.index()],
+            SkillCard::Dash => DASH_COOLDOWN[rarity.index()],
+            SkillCard::Thorns | SkillCard::Lifesteal => unreachable!(),
+        };
+    }
+
+    resolve_enemy_phase_and_end_of_turn(state, &mut next, rng);
+    next
+}
+
+/// Scans from the player's position in `direction`, up to a rarity-scaled
+/// range, for the first living enemy — stopping early at a wall or the grid
+/// edge — and resolves an attack against it using the player's own
+/// damage/hit-chance stats, exactly like the melee bump-attack in
+/// `resolve_turn`. No effect if no enemy is found within range.
+fn apply_ranged_attack(
+    state: &GameState,
+    next: &mut GameState,
+    direction: Direction,
+    rarity: RarityTier,
+    rng: &mut impl Rng,
+) {
+    let (dx, dy) = direction.delta();
+    let range = RANGED_ATTACK_RANGE[rarity.index()];
+    let mut pos = state.player;
+    for _ in 0..range {
+        pos = Position {
+            x: pos.x + dx,
+            y: pos.y + dy,
+        };
+        if !state.is_walkable(pos) {
+            break;
+        }
+        if let Some(enemy) = next
+            .enemies
+            .iter_mut()
+            .find(|enemy| enemy.hp > 0 && enemy.position == pos)
+        {
+            apply_player_attack_on_enemy(state, enemy, &mut next.player_hp, rng);
+            return;
+        }
+    }
+}
+
+/// Moves the player up to a rarity-scaled distance in `direction`, stopping
+/// at the first wall (or grid edge). Passes through a living enemy's tile
+/// without dealing or taking damage — that tile doesn't count against the
+/// distance budget — but only when the tile beyond it is clear (walkable and
+/// not itself occupied by another living enemy); otherwise the dash stops
+/// just short of the enemy. Without this lookahead, an enemy sitting right
+/// in front of a wall would strand the player on the enemy's own tile,
+/// handing it a free, undodgeable bump-attack in the very same turn's enemy
+/// phase — contradicting "without dealing or taking damage."
+fn apply_dash(next: &mut GameState, direction: Direction, rarity: RarityTier) {
+    let (dx, dy) = direction.delta();
+    let mut distance_remaining = DASH_DISTANCE[rarity.index()];
+    let mut pos = next.player;
+    while distance_remaining > 0 {
+        let candidate = Position {
+            x: pos.x + dx,
+            y: pos.y + dy,
+        };
+        if !next.is_walkable(candidate) {
+            break;
+        }
+        let is_enemy_tile = |tile: Position| next.enemies.iter().any(|enemy| enemy.hp > 0 && enemy.position == tile);
+        if is_enemy_tile(candidate) {
+            let beyond = Position {
+                x: candidate.x + dx,
+                y: candidate.y + dy,
+            };
+            if !next.is_walkable(beyond) || is_enemy_tile(beyond) {
+                break; // no room to land past the enemy: stop short of it
+            }
+            pos = candidate; // pass through without consuming the distance budget
+            continue;
+        }
+        pos = candidate;
+        distance_remaining -= 1;
+    }
+    next.player = pos;
+}
+
+/// Runs the enemy phase and end-of-turn checks shared by every turn
+/// regardless of which `PlayerAction` resolved it: each living enemy either
+/// bump-attacks the player or takes one step toward them, in vector order
+/// (an enemy won't step onto a tile another living enemy already occupies
+/// this turn, checked against the in-progress `next.enemies`, not the
+/// pre-turn snapshot); then checks death (`Status::Died`) and staircase
+/// arrival (`Status::ChoosingReward` + a fresh `reward_offer`), with death
+/// taking precedence over a same-turn staircase arrival.
+fn resolve_enemy_phase_and_end_of_turn(state: &GameState, next: &mut GameState, rng: &mut impl Rng) {
     for i in 0..next.enemies.len() {
         if next.enemies[i].hp <= 0 {
             continue;
@@ -837,8 +1071,6 @@ fn resolve_turn(state: &GameState, direction: Direction, rng: &mut impl Rng) -> 
         next.status = Status::ChoosingReward;
         next.reward_offer = Some(generate_reward_offer(next.depth, &next.owned_skills, rng));
     }
-
-    next
 }
 
 #[cfg(test)]
@@ -984,6 +1216,7 @@ mod tests {
             reward_offer: None,
             depth: 1,
             owned_skills: Vec::new(),
+            active_skill_cooldowns: Vec::new(),
         }
     }
 
@@ -1038,6 +1271,7 @@ mod tests {
             reward_offer: None,
             depth: 1,
             owned_skills: Vec::new(),
+            active_skill_cooldowns: Vec::new(),
         };
         let before = state.player;
         let mut rng = StdRng::seed_from_u64(0);
@@ -1070,6 +1304,7 @@ mod tests {
             reward_offer: None,
             depth: 1,
             owned_skills: Vec::new(),
+            active_skill_cooldowns: Vec::new(),
         };
         for direction in [
             Direction::Up,
@@ -1287,6 +1522,7 @@ mod tests {
             reward_offer: None,
             depth: 1,
             owned_skills: Vec::new(),
+            active_skill_cooldowns: Vec::new(),
         };
         let seed = (0..1000u64)
             .find(|&seed| {
@@ -1329,6 +1565,7 @@ mod tests {
             reward_offer: None,
             depth: 1,
             owned_skills: Vec::new(),
+            active_skill_cooldowns: Vec::new(),
         }
     }
 
@@ -1374,6 +1611,7 @@ mod tests {
             reward_offer: None,
             depth: 1,
             owned_skills: Vec::new(),
+            active_skill_cooldowns: Vec::new(),
         };
         let seed = (0..1000u64)
             .find(|&seed| {
@@ -1421,6 +1659,7 @@ mod tests {
             reward_offer: None,
             depth: 1,
             owned_skills: Vec::new(),
+            active_skill_cooldowns: Vec::new(),
         };
         let mut rng = StdRng::seed_from_u64(0);
         let next = step(&state, PlayerAction::Move(Direction::Left), &mut rng);
@@ -1606,6 +1845,7 @@ mod tests {
             reward_offer: None,
             depth: 1,
             owned_skills: Vec::new(),
+            active_skill_cooldowns: Vec::new(),
         };
         let mut both_hit_in_one_turn = false;
         for seed in 0..2000u64 {
@@ -1662,6 +1902,7 @@ mod tests {
             reward_offer: None,
             depth: 1,
             owned_skills: Vec::new(),
+            active_skill_cooldowns: Vec::new(),
         };
         // Player can't move (blocked by the wall boundary above), isolating
         // the enemy chase phase from any player-movement side effect.
@@ -1824,6 +2065,464 @@ mod tests {
 
         let fresh = generate_level(0);
         assert!(fresh.owned_skills.is_empty());
+    }
+
+    #[test]
+    fn active_skill_state_is_absent_after_a_death_triggered_generate_level() {
+        let mut state = generate_level(0);
+        state.owned_skills = vec![OwnedSkill {
+            skill: SkillCard::RangedAttack,
+            rarity: RarityTier::Legendary,
+        }];
+        state.active_skill_cooldowns = vec![(SkillCard::RangedAttack, 3)];
+        assert!(!state.active_skill_cooldowns.is_empty());
+
+        let fresh = generate_level(0);
+        assert!(fresh.owned_skills.is_empty());
+        assert!(fresh.active_skill_cooldowns.is_empty());
+    }
+
+    #[test]
+    fn ranged_attack_and_dash_are_excluded_from_offers_once_owned() {
+        for skill in [SkillCard::RangedAttack, SkillCard::Dash] {
+            let owned = [OwnedSkill { skill, rarity: RarityTier::Common }];
+            for seed in 0..500u64 {
+                let mut rng = StdRng::seed_from_u64(seed);
+                let offer = generate_reward_offer(1, &owned, &mut rng);
+                for slot in offer {
+                    assert_ne!(
+                        slot.card,
+                        RewardCardTemplate::Skill(skill),
+                        "seed {seed} re-offered an already-owned {skill:?}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn picking_an_active_skill_card_adds_a_ready_cooldown_entry() {
+        let mut state = staircase_adjacent_state();
+        state.status = Status::ChoosingReward;
+        state.reward_offer = Some([
+            RewardCardOffer {
+                card: RewardCardTemplate::Skill(SkillCard::RangedAttack),
+                rarity: RarityTier::Rare,
+            },
+            RewardCardOffer {
+                card: RewardCardTemplate::StatModifier(StatModifierCard::MaxHp),
+                rarity: RarityTier::Common,
+            },
+            RewardCardOffer {
+                card: RewardCardTemplate::StatModifier(StatModifierCard::Damage),
+                rarity: RarityTier::Common,
+            },
+        ]);
+        let mut rng = StdRng::seed_from_u64(0);
+        let next = step(&state, PlayerAction::PickReward(0), &mut rng);
+        assert_eq!(
+            next.owned_skills,
+            vec![OwnedSkill {
+                skill: SkillCard::RangedAttack,
+                rarity: RarityTier::Rare
+            }]
+        );
+        assert_eq!(next.active_skill_cooldowns, vec![(SkillCard::RangedAttack, 0)]);
+    }
+
+    #[test]
+    fn active_skill_cooldowns_reset_to_ready_on_descend() {
+        let owned = vec![OwnedSkill {
+            skill: SkillCard::RangedAttack,
+            rarity: RarityTier::Common,
+        }];
+        let next = generate_next_level(
+            1,
+            2,
+            PLAYER_STARTING_HP,
+            PLAYER_STARTING_HP,
+            PLAYER_STARTING_MIN_DAMAGE,
+            PLAYER_STARTING_MAX_DAMAGE,
+            PLAYER_STARTING_HIT_CHANCE,
+            owned,
+        );
+        assert_eq!(next.active_skill_cooldowns, vec![(SkillCard::RangedAttack, 0)]);
+    }
+
+    /// `corridor_state()` with the enemy owning a `RangedAttack`/`Dash` slot
+    /// set up as ready (cooldown 0) at the given rarity, and a guaranteed-hit
+    /// player so Ranged Attack tests don't need seed-searching.
+    fn corridor_state_with_ready_active_skill(skill: SkillCard, rarity: RarityTier) -> GameState {
+        let mut state = corridor_state();
+        state.owned_skills = vec![OwnedSkill { skill, rarity }];
+        state.active_skill_cooldowns = vec![(skill, 0)];
+        state.player_hit_chance = 1.0;
+        state.player_min_damage = 7;
+        state.player_max_damage = 7;
+        state
+    }
+
+    #[test]
+    fn using_ranged_attack_hits_the_first_living_enemy_within_range() {
+        // corridor_state(): player at x=1, enemy at x=3 — 2 tiles away, well
+        // within even the Common rarity's range of 3.
+        let mut state = corridor_state_with_ready_active_skill(SkillCard::RangedAttack, RarityTier::Common);
+        state.enemies[0].hp = 100;
+        state.enemies[0].max_hp = 100;
+
+        let mut rng = StdRng::seed_from_u64(0);
+        let next = step(
+            &state,
+            PlayerAction::UseSkill(SkillCard::RangedAttack, Direction::Right),
+            &mut rng,
+        );
+        assert_eq!(next.enemies[0].damage_taken, 7);
+        assert_eq!(next.enemies[0].hp, 93);
+    }
+
+    #[test]
+    fn ranged_attack_does_nothing_if_no_enemy_within_range() {
+        let mut state = corridor_state_with_ready_active_skill(SkillCard::RangedAttack, RarityTier::Common);
+        state.width = 8;
+        state.height = 1;
+        state.tiles = vec![Tile::Floor; 8];
+        state.player = Position { x: 1, y: 0 };
+        state.enemies[0].position = Position { x: 5, y: 0 }; // 4 tiles away, past Common's range of 3
+        state.enemies[0].hp = 100;
+        state.enemies[0].max_hp = 100;
+        state.staircase = Position { x: 0, y: 0 }; // avoid the enemy's new spot coinciding with the staircase
+
+        let mut rng = StdRng::seed_from_u64(0);
+        let next = step(
+            &state,
+            PlayerAction::UseSkill(SkillCard::RangedAttack, Direction::Right),
+            &mut rng,
+        );
+        assert_eq!(next.enemies[0].hp, 100);
+        assert_eq!(next.enemies[0].damage_taken, 0);
+        assert_eq!(next.player, state.player);
+    }
+
+    #[test]
+    fn ranged_attack_hits_the_closest_enemy_when_multiple_are_in_line() {
+        let mut state = corridor_state_with_ready_active_skill(SkillCard::RangedAttack, RarityTier::Legendary);
+        state.width = 8;
+        state.height = 1;
+        state.tiles = vec![Tile::Floor; 8];
+        state.player = Position { x: 1, y: 0 };
+        state.staircase = Position { x: 7, y: 0 };
+        state.enemies = vec![
+            Enemy { position: Position { x: 3, y: 0 }, hp: 100, max_hp: 100, damage_taken: 0 },
+            Enemy { position: Position { x: 5, y: 0 }, hp: 100, max_hp: 100, damage_taken: 0 },
+        ];
+
+        let mut rng = StdRng::seed_from_u64(0);
+        let next = step(
+            &state,
+            PlayerAction::UseSkill(SkillCard::RangedAttack, Direction::Right),
+            &mut rng,
+        );
+        assert_eq!(next.enemies[0].damage_taken, 7);
+        assert_eq!(next.enemies[0].hp, 93);
+        assert_eq!(next.enemies[1].damage_taken, 0);
+        assert_eq!(next.enemies[1].hp, 100);
+    }
+
+    #[test]
+    fn ranged_attack_is_blocked_by_a_wall_before_reaching_a_farther_enemy() {
+        let mut state = corridor_state_with_ready_active_skill(SkillCard::RangedAttack, RarityTier::Legendary);
+        state.width = 6;
+        state.height = 1;
+        state.tiles = vec![
+            Tile::Floor,
+            Tile::Floor,
+            Tile::Wall,
+            Tile::Floor,
+            Tile::Floor,
+            Tile::Floor,
+        ];
+        state.player = Position { x: 1, y: 0 };
+        state.staircase = Position { x: 5, y: 0 };
+        state.enemies = vec![Enemy {
+            position: Position { x: 4, y: 0 },
+            hp: 100,
+            max_hp: 100,
+            damage_taken: 0,
+        }];
+
+        let mut rng = StdRng::seed_from_u64(0);
+        let next = step(
+            &state,
+            PlayerAction::UseSkill(SkillCard::RangedAttack, Direction::Right),
+            &mut rng,
+        );
+        assert_eq!(next.enemies[0].hp, 100);
+        assert_eq!(next.enemies[0].damage_taken, 0);
+    }
+
+    #[test]
+    fn using_ranged_attack_before_cooldown_reaches_zero_is_fully_inert() {
+        let mut state = corridor_state_with_ready_active_skill(SkillCard::RangedAttack, RarityTier::Common);
+        state.active_skill_cooldowns = vec![(SkillCard::RangedAttack, 3)];
+        state.enemies[0].hp = 100;
+        state.enemies[0].max_hp = 100;
+
+        let mut rng = StdRng::seed_from_u64(0);
+        let next = step(
+            &state,
+            PlayerAction::UseSkill(SkillCard::RangedAttack, Direction::Right),
+            &mut rng,
+        );
+        assert_eq!(next.enemies[0].hp, 100, "no-op skill use must not deal damage");
+        assert_eq!(
+            next.active_skill_cooldowns,
+            vec![(SkillCard::RangedAttack, 3)],
+            "cooldown must not tick further on a blocked use"
+        );
+        assert_eq!(next.player, state.player, "no turn consumed means the player doesn't move either");
+        assert_eq!(
+            next.enemies[0].position, state.enemies[0].position,
+            "enemies must not act on a fully-inert blocked skill use"
+        );
+    }
+
+    #[test]
+    fn using_ranged_attack_resets_cooldown_to_the_rarity_scaled_value() {
+        for rarity in RarityTier::ALL {
+            let state = corridor_state_with_ready_active_skill(SkillCard::RangedAttack, rarity);
+            let mut rng = StdRng::seed_from_u64(0);
+            let next = step(
+                &state,
+                PlayerAction::UseSkill(SkillCard::RangedAttack, Direction::Right),
+                &mut rng,
+            );
+            assert_eq!(
+                next.active_skill_cooldowns,
+                vec![(SkillCard::RangedAttack, RANGED_ATTACK_COOLDOWN[rarity.index()])]
+            );
+        }
+    }
+
+    #[test]
+    fn active_skill_cooldowns_tick_down_once_per_move_turn() {
+        let mut state = corridor_state();
+        state.owned_skills = vec![OwnedSkill {
+            skill: SkillCard::RangedAttack,
+            rarity: RarityTier::Common,
+        }];
+        state.active_skill_cooldowns = vec![(SkillCard::RangedAttack, 2)];
+        // Player boxed against the left wall so `Move(Left)` never actually
+        // moves — isolating the cooldown tick from any combat side effect.
+        state.player = Position { x: 0, y: 0 };
+        state.enemies[0].position = Position { x: 3, y: 0 };
+
+        let mut rng = StdRng::seed_from_u64(0);
+        let after_one = step(&state, PlayerAction::Move(Direction::Left), &mut rng);
+        assert_eq!(after_one.active_skill_cooldowns, vec![(SkillCard::RangedAttack, 1)]);
+
+        let mut rng = StdRng::seed_from_u64(0);
+        let after_two = step(&after_one, PlayerAction::Move(Direction::Left), &mut rng);
+        assert_eq!(after_two.active_skill_cooldowns, vec![(SkillCard::RangedAttack, 0)]);
+
+        // Saturates at 0 rather than underflowing.
+        let mut rng = StdRng::seed_from_u64(0);
+        let after_three = step(&after_two, PlayerAction::Move(Direction::Left), &mut rng);
+        assert_eq!(after_three.active_skill_cooldowns, vec![(SkillCard::RangedAttack, 0)]);
+    }
+
+    #[test]
+    fn each_owned_active_skill_has_an_independent_cooldown() {
+        let mut state = corridor_state();
+        state.owned_skills = vec![
+            OwnedSkill { skill: SkillCard::RangedAttack, rarity: RarityTier::Common },
+            OwnedSkill { skill: SkillCard::Dash, rarity: RarityTier::Common },
+        ];
+        state.active_skill_cooldowns = vec![(SkillCard::RangedAttack, 0), (SkillCard::Dash, 3)];
+        state.player_hit_chance = 1.0;
+        state.player_min_damage = 7;
+        state.player_max_damage = 7;
+        state.enemies[0].hp = 100;
+        state.enemies[0].max_hp = 100;
+
+        let mut rng = StdRng::seed_from_u64(0);
+        let next = step(
+            &state,
+            PlayerAction::UseSkill(SkillCard::RangedAttack, Direction::Right),
+            &mut rng,
+        );
+        assert_eq!(
+            next.active_skill_cooldowns,
+            vec![
+                (SkillCard::RangedAttack, RANGED_ATTACK_COOLDOWN[RarityTier::Common.index()]),
+                (SkillCard::Dash, 2),
+            ]
+        );
+    }
+
+    #[test]
+    fn dash_moves_the_rarity_scaled_distance_in_the_chosen_direction() {
+        for rarity in RarityTier::ALL {
+            let mut state = corridor_state_with_ready_active_skill(SkillCard::Dash, rarity);
+            state.width = 10;
+            state.height = 1;
+            state.tiles = vec![Tile::Floor; 10];
+            state.player = Position { x: 1, y: 0 };
+            state.staircase = Position { x: 9, y: 0 };
+            state.enemies = vec![];
+
+            let mut rng = StdRng::seed_from_u64(0);
+            let next = step(
+                &state,
+                PlayerAction::UseSkill(SkillCard::Dash, Direction::Right),
+                &mut rng,
+            );
+            assert_eq!(next.player.x, 1 + DASH_DISTANCE[rarity.index()]);
+        }
+    }
+
+    #[test]
+    fn dash_stops_at_the_first_wall() {
+        let mut state = corridor_state_with_ready_active_skill(SkillCard::Dash, RarityTier::Legendary); // distance 3
+        state.width = 6;
+        state.height = 1;
+        state.tiles = vec![
+            Tile::Floor,
+            Tile::Floor,
+            Tile::Floor,
+            Tile::Wall,
+            Tile::Floor,
+            Tile::Floor,
+        ];
+        state.player = Position { x: 1, y: 0 };
+        state.staircase = Position { x: 5, y: 0 };
+        state.enemies = vec![];
+
+        let mut rng = StdRng::seed_from_u64(0);
+        let next = step(
+            &state,
+            PlayerAction::UseSkill(SkillCard::Dash, Direction::Right),
+            &mut rng,
+        );
+        assert_eq!(next.player, Position { x: 2, y: 0 }, "must stop at the last floor tile before the wall");
+    }
+
+    #[test]
+    fn dash_passes_through_a_living_enemy_without_dealing_or_taking_damage() {
+        let mut state = corridor_state_with_ready_active_skill(SkillCard::Dash, RarityTier::Legendary); // distance 3
+        state.width = 8;
+        state.height = 1;
+        state.tiles = vec![Tile::Floor; 8];
+        state.player = Position { x: 1, y: 0 };
+        state.staircase = Position { x: 7, y: 0 };
+        state.enemies = vec![Enemy {
+            position: Position { x: 3, y: 0 }, // one tile into the dash path
+            hp: 100,
+            max_hp: 100,
+            damage_taken: 0,
+        }];
+
+        let mut rng = StdRng::seed_from_u64(0);
+        let next = step(
+            &state,
+            PlayerAction::UseSkill(SkillCard::Dash, Direction::Right),
+            &mut rng,
+        );
+        assert_eq!(next.enemies[0].hp, 100, "the enemy must take no damage from the dash");
+        assert_eq!(next.enemies[0].damage_taken, 0);
+        // The enemy's tile doesn't count against the distance budget, so the
+        // player travels the full rarity-scaled distance of genuine floor
+        // tiles *plus* the one free pass over the enemy's tile.
+        assert_eq!(
+            next.player.x,
+            1 + DASH_DISTANCE[RarityTier::Legendary.index()] + 1,
+            "dash must not stop at the enemy's tile, and passing through it must be free"
+        );
+        assert_eq!(next.player_hp, state.player_hp, "the player must take no damage from passing through");
+    }
+
+    #[test]
+    fn dash_lands_exactly_on_the_far_side_of_an_enemy_at_the_end_of_its_distance() {
+        // Regression test: the enemy sits exactly `DASH_DISTANCE` tiles away
+        // with open floor beyond it — before the lookahead fix, the dash
+        // loop's distance budget ran out exactly on the enemy's tile,
+        // letting that enemy bump-attack the player in the very same turn's
+        // enemy phase, contradicting Dash's "no damage" guarantee.
+        let mut state = corridor_state_with_ready_active_skill(SkillCard::Dash, RarityTier::Common); // distance 2
+        state.width = 8;
+        state.height = 1;
+        state.tiles = vec![Tile::Floor; 8];
+        state.player = Position { x: 1, y: 0 };
+        state.staircase = Position { x: 7, y: 0 };
+        state.enemies = vec![Enemy {
+            position: Position { x: 3, y: 0 }, // exactly DASH_DISTANCE[Common] = 2 tiles away
+            hp: 100,
+            max_hp: 100,
+            damage_taken: 0,
+        }];
+
+        let mut rng = StdRng::seed_from_u64(0);
+        let next = step(
+            &state,
+            PlayerAction::UseSkill(SkillCard::Dash, Direction::Right),
+            &mut rng,
+        );
+        assert_ne!(
+            next.player, next.enemies[0].position,
+            "the player must never rest on a living enemy's tile after a dash"
+        );
+        assert_eq!(next.player_hp, state.player_hp, "no same-turn bump-attack from a dash-adjacent overlap");
+    }
+
+    #[test]
+    fn dash_stops_short_of_an_enemy_with_no_room_to_land_beyond_it() {
+        // The enemy sits one tile into the dash path with a wall immediately
+        // behind it, leaving no tile to land on past it — the dash must stop
+        // just short of the enemy rather than resting on its tile.
+        let mut state = corridor_state_with_ready_active_skill(SkillCard::Dash, RarityTier::Legendary); // distance 3
+        state.width = 5;
+        state.height = 1;
+        state.tiles = vec![Tile::Floor, Tile::Floor, Tile::Floor, Tile::Wall, Tile::Wall];
+        state.player = Position { x: 1, y: 0 };
+        state.staircase = Position { x: 0, y: 0 };
+        state.enemies = vec![Enemy {
+            position: Position { x: 2, y: 0 },
+            hp: 100,
+            max_hp: 100,
+            damage_taken: 0,
+        }];
+
+        let mut rng = StdRng::seed_from_u64(0);
+        let next = step(
+            &state,
+            PlayerAction::UseSkill(SkillCard::Dash, Direction::Right),
+            &mut rng,
+        );
+        assert_eq!(next.player, Position { x: 1, y: 0 }, "must stop short, never resting on the enemy's tile");
+        assert_eq!(next.enemies[0].hp, 100);
+        assert_eq!(next.player_hp, state.player_hp);
+    }
+
+    #[test]
+    fn using_dash_before_cooldown_reaches_zero_is_fully_inert() {
+        let mut state = corridor_state_with_ready_active_skill(SkillCard::Dash, RarityTier::Common);
+        state.active_skill_cooldowns = vec![(SkillCard::Dash, 4)];
+
+        let mut rng = StdRng::seed_from_u64(0);
+        let next = step(
+            &state,
+            PlayerAction::UseSkill(SkillCard::Dash, Direction::Right),
+            &mut rng,
+        );
+        assert_eq!(next.player, state.player, "no-op skill use must not move the player");
+        assert_eq!(
+            next.active_skill_cooldowns,
+            vec![(SkillCard::Dash, 4)],
+            "cooldown must not tick further on a blocked use"
+        );
+        assert_eq!(
+            next.enemies[0].position, state.enemies[0].position,
+            "enemies must not act on a fully-inert blocked skill use"
+        );
     }
 
     /// Counts how many of `N` seeded rolls at `depth` land each rarity tier,
