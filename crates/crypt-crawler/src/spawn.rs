@@ -2,22 +2,44 @@ use bevy::prelude::*;
 
 use crate::components::{
     DAMAGE_TEXT_COLOR, DAMAGE_TEXT_DURATION, DAMAGE_TEXT_FONT_SIZE, DEPTH_HUD_PANEL_FILL_COLOR,
-    DEPTH_HUD_PANEL_HEIGHT, DEPTH_HUD_PANEL_WIDTH, DepthHud, DepthHudPanel, ENEMY_GLYPH_COLOR,
-    ENEMY_HP_FG_COLOR, EnemyGlyph, EnemyHpBarBg, EnemyHpBarFg, EnemyId, FLOATING_TEXT_CAP,
-    FloatingDamageText, HP_BAR_HEIGHT, HP_BAR_WIDTH, HP_BAR_Y_OFFSET, Level,
-    OWNED_SKILL_HUD_LINE_HEIGHT, OWNED_SKILL_HUD_PANEL_HEIGHT, OWNED_SKILL_HUD_PANEL_WIDTH,
-    OwnedSkillHud, OwnedSkillHudPanel, OwnedSkillHudPanelBorder, PANEL_BORDER_COLOR,
-    PANEL_BORDER_INSET, PLAYER_GLYPH_COLOR, PLAYER_HP_FG_COLOR, PlayerGlyph, PlayerHpBarBg,
-    PlayerHpBarFg, REWARD_CARD_HEADER_OFFSET, REWARD_CARD_LINE_HEIGHT, REWARD_CARD_PANEL_HEIGHT,
-    REWARD_CARD_PANEL_WIDTH, RestartScreenGlyph, RewardCardGlyph, RewardCardPanelBorder,
-    RewardCardPanelFill, SKILL_FX_CAP, SkillEffectFx, TILE_SIZE, TileGlyph,
+    DEPTH_HUD_PANEL_HEIGHT, DEPTH_HUD_PANEL_WIDTH, DepthHud, DepthHudPanel, ENEMY_HP_FG_COLOR,
+    EnemyGlyph, EnemyHpBarBg, EnemyHpBarFg, EnemyId, FLOATING_TEXT_CAP, FloatingDamageText,
+    HP_BAR_HEIGHT, HP_BAR_WIDTH, HP_BAR_Y_OFFSET, Level, OWNED_SKILL_HUD_LINE_HEIGHT,
+    OWNED_SKILL_HUD_PANEL_HEIGHT, OWNED_SKILL_HUD_PANEL_WIDTH, OwnedSkillHud, OwnedSkillHudPanel,
+    OwnedSkillHudPanelBorder, PANEL_BORDER_COLOR, PANEL_BORDER_INSET, PLAYER_HP_FG_COLOR,
+    PLAYER_TILE_INDEX, PlayerGlyph, PlayerHpBarBg, PlayerHpBarFg, REWARD_CARD_HEADER_OFFSET,
+    REWARD_CARD_LINE_HEIGHT, REWARD_CARD_PANEL_HEIGHT, REWARD_CARD_PANEL_WIDTH,
+    RestartScreenGlyph, RewardCardGlyph, RewardCardPanelBorder, RewardCardPanelFill,
+    SKILL_FX_CAP, SkillEffectFx, TILE_ATLAS_COLUMNS, TILE_ATLAS_ROWS, TILE_ATLAS_TILE_PX,
+    TILE_SIZE, TileAtlas, TileGlyph,
 };
 use crate::game::{ENEMY_CAP, EnemyArchetype, GRID_HEIGHT, GRID_WIDTH, STARTING_DEPTH};
-use crate::render::{hp_bar_translation, tile_glyph_and_color, tile_translation};
+use crate::render::{atlas_sprite, enemy_atlas_index, hp_bar_translation, tile_atlas_index, tile_translation};
 use crate::rewards::SkillCard;
 
 pub(crate) fn spawn_camera(mut commands: Commands) {
     commands.spawn(Camera2d);
+}
+
+/// Loads `assets/tiles/dungeon_tiles.png` and slices it into the fixed grid
+/// every tile/player/enemy sprite indexes into, then inserts the result as
+/// the `TileAtlas` resource. Must run before `spawn_level` (see `main.rs`'s
+/// `.chain()`'d Startup ordering) since that system reads `Res<TileAtlas>`.
+#[allow(clippy::needless_pass_by_value)] // Bevy systems require Res<T> by value, not &Res<T>
+pub(crate) fn setup_tile_atlas(
+    mut commands: Commands,
+    asset_server: Res<AssetServer>,
+    mut layouts: ResMut<Assets<TextureAtlasLayout>>,
+) {
+    let image = asset_server.load("tiles/dungeon_tiles.png");
+    let layout = layouts.add(TextureAtlasLayout::from_grid(
+        UVec2::splat(TILE_ATLAS_TILE_PX),
+        TILE_ATLAS_COLUMNS,
+        TILE_ATLAS_ROWS,
+        None,
+        None,
+    ));
+    commands.insert_resource(TileAtlas { image, layout });
 }
 
 /// Spawns a two-layer bordered panel: a full-size `border_marker` sprite in
@@ -58,20 +80,14 @@ fn spawn_bordered_panel(
 }
 
 #[allow(clippy::needless_pass_by_value)] // Bevy systems require Res<T> by value, not &Res<T>
-pub(crate) fn spawn_level(mut commands: Commands, level: Res<Level>) {
+pub(crate) fn spawn_level(mut commands: Commands, level: Res<Level>, tile_atlas: Res<TileAtlas>) {
     let state = &level.state;
     for y in 0..state.height {
         for x in 0..state.width {
             #[allow(clippy::cast_sign_loss)] // loop bounds are non-negative by construction
             let idx = (y * state.width + x) as usize;
-            let (glyph, color) = tile_glyph_and_color(state.tiles[idx]);
             commands.spawn((
-                Text2d::new(glyph),
-                TextFont {
-                    font_size: TILE_SIZE,
-                    ..default()
-                },
-                TextColor(color),
+                atlas_sprite(&tile_atlas, tile_atlas_index(state.tiles[idx])),
                 Transform::from_translation(tile_translation(x, y, state)),
                 TileGlyph { index: idx },
             ));
@@ -79,39 +95,30 @@ pub(crate) fn spawn_level(mut commands: Commands, level: Res<Level>) {
     }
 
     commands.spawn((
-        Text2d::new("@"),
-        TextFont {
-            font_size: TILE_SIZE,
-            ..default()
-        },
-        TextColor(PLAYER_GLYPH_COLOR),
+        atlas_sprite(&tile_atlas, PLAYER_TILE_INDEX),
         Transform::from_translation(tile_translation(state.player.x, state.player.y, state)),
         PlayerGlyph,
     ));
 
     for i in 0..ENEMY_CAP {
-        let (glyph, translation, visibility) = match state.enemies.get(i) {
+        let (index, translation, visibility) = match state.enemies.get(i) {
             Some(enemy) => (
-                enemy.archetype.glyph(),
+                enemy_atlas_index(enemy.archetype),
                 tile_translation(enemy.position.x, enemy.position.y, state),
                 Visibility::Visible,
             ),
-            // Unused slot: the glyph is whatever `sync_enemy_glyph` writes the
-            // first time this slot is occupied, so the placeholder is arbitrary.
+            // Unused slot: the sprite index is whatever `sync_enemy_glyph`
+            // writes the first time this slot is occupied, so the
+            // placeholder is arbitrary.
             None => (
-                EnemyArchetype::Crawler.glyph(),
+                enemy_atlas_index(EnemyArchetype::Crawler),
                 Vec3::ZERO,
                 Visibility::Hidden,
             ),
         };
 
         commands.spawn((
-            Text2d::new(glyph),
-            TextFont {
-                font_size: TILE_SIZE,
-                ..default()
-            },
-            TextColor(ENEMY_GLYPH_COLOR),
+            atlas_sprite(&tile_atlas, index),
             Transform::from_translation(translation),
             visibility,
             EnemyGlyph,

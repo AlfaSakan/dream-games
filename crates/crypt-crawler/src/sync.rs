@@ -9,7 +9,8 @@ use crate::components::{
 };
 use crate::game::Status;
 use crate::render::{
-    hp_bar_translation, rarity_color, tile_glyph_and_color, tile_translation, update_hp_bar_fg,
+    enemy_atlas_index, hp_bar_translation, rarity_color, tile_atlas_index, tile_translation,
+    update_hp_bar_fg,
 };
 use crate::rewards::{LIFESTEAL_MAGNITUDE, SkillCard, THORNS_MAGNITUDE};
 
@@ -21,16 +22,16 @@ use crate::rewards::{LIFESTEAL_MAGNITUDE, SkillCard, THORNS_MAGNITUDE};
 pub(crate) fn sync_tile_glyphs(
     level: Res<Level>,
     mut last_synced_generation: Local<Option<u32>>,
-    mut query: Query<(&TileGlyph, &mut Text2d, &mut TextColor)>,
+    mut query: Query<(&TileGlyph, &mut Sprite)>,
 ) {
     if *last_synced_generation == Some(level.layout_generation) {
         return;
     }
     *last_synced_generation = Some(level.layout_generation);
-    for (tile_glyph, mut text, mut color) in &mut query {
-        let (glyph, tile_color) = tile_glyph_and_color(level.state.tiles[tile_glyph.index]);
-        text.0 = glyph.to_string();
-        color.0 = tile_color;
+    for (tile_glyph, mut sprite) in &mut query {
+        if let Some(atlas) = sprite.texture_atlas.as_mut() {
+            atlas.index = tile_atlas_index(level.state.tiles[tile_glyph.index]);
+        }
     }
 }
 
@@ -56,15 +57,17 @@ pub(crate) fn sync_player_glyph(
 #[allow(clippy::needless_pass_by_value)] // Bevy systems require Res<T> by value, not &Res<T>
 pub(crate) fn sync_enemy_glyph(
     level: Res<Level>,
-    mut query: Query<(&EnemyId, &mut Text2d, &mut Transform, &mut Visibility), With<EnemyGlyph>>,
+    mut query: Query<(&EnemyId, &mut Sprite, &mut Transform, &mut Visibility), With<EnemyGlyph>>,
 ) {
     if !level.is_changed() {
         return;
     }
-    for (id, mut text, mut transform, mut visibility) in &mut query {
+    for (id, mut sprite, mut transform, mut visibility) in &mut query {
         match level.state.enemies.get(id.0) {
             Some(enemy) if enemy.hp > 0 => {
-                text.0 = enemy.archetype.glyph().to_string();
+                if let Some(atlas) = sprite.texture_atlas.as_mut() {
+                    atlas.index = enemy_atlas_index(enemy.archetype);
+                }
                 transform.translation =
                     tile_translation(enemy.position.x, enemy.position.y, &level.state);
                 *visibility = Visibility::Visible;

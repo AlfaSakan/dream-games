@@ -13,8 +13,8 @@ use components::{ArmedSkill, Level};
 use dungeon::generate_level;
 use input::{handle_input, handle_restart_input, handle_reward_input};
 use spawn::{
-    spawn_camera, spawn_floating_text_pool, spawn_hud, spawn_level, spawn_owned_skill_hud,
-    spawn_restart_screen, spawn_reward_screen, spawn_skill_fx_pool,
+    setup_tile_atlas, spawn_camera, spawn_floating_text_pool, spawn_hud, spawn_level,
+    spawn_owned_skill_hud, spawn_restart_screen, spawn_reward_screen, spawn_skill_fx_pool,
 };
 use sync::{
     animate_floating_damage_text, sync_depth_hud, sync_enemy_glyph, sync_enemy_hp_bar,
@@ -58,6 +58,10 @@ fn main() {
             Startup,
             (
                 spawn_camera,
+                // Must run before `spawn_level` — it inserts the `TileAtlas`
+                // resource `spawn_level` reads to build tile/player/enemy
+                // sprites, hence this whole tuple being `.chain()`'d below.
+                setup_tile_atlas,
                 spawn_level,
                 spawn_restart_screen,
                 spawn_reward_screen,
@@ -65,7 +69,8 @@ fn main() {
                 spawn_owned_skill_hud,
                 spawn_floating_text_pool,
                 spawn_skill_fx_pool,
-            ),
+            )
+                .chain(),
         )
         .add_systems(
             Update,

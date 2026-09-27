@@ -3,8 +3,8 @@ use bevy::prelude::*;
 use crate::combat::{Direction, PlayerAction, step};
 use crate::components::{
     ArmedSkill, DAMAGE_TEXT_COLOR, DASH_TRAIL_COLOR, DASH_TRAIL_DURATION, DASH_TRAIL_THICKNESS,
-    DamageFlash, ENEMY_GLYPH_COLOR, ENEMY_HP_FG_COLOR, EnemyGlyph, EnemyHpBarFg, EnemyId,
-    FLASH_COLOR, FLASH_DURATION, FloatingDamageText, HEAL_TEXT_COLOR, Level, PLAYER_GLYPH_COLOR,
+    DamageFlash, ENEMY_HP_FG_COLOR, EnemyGlyph, EnemyHpBarFg, EnemyId, FLASH_COLOR,
+    FLASH_DURATION, FloatingDamageText, GLYPH_BASE_TINT, GLYPH_FLASH_TINT, HEAL_TEXT_COLOR, Level,
     PLAYER_HP_FG_COLOR, PlayerGlyph, PlayerHpBarFg, RANGED_BEAM_COLOR, RANGED_BEAM_DURATION,
     RANGED_BEAM_THICKNESS, SkillEffectFx, THORNS_TEXT_COLOR, TILE_SIZE,
 };
@@ -180,7 +180,7 @@ pub(crate) fn handle_input(
         // enemy's glyph is about to be hidden.
         if next.player_damage_taken > 0 {
             if let Ok(entity) = player_glyph.single() {
-                flash(&mut commands, entity, PLAYER_GLYPH_COLOR, FLASH_COLOR);
+                flash(&mut commands, entity, GLYPH_BASE_TINT, GLYPH_FLASH_TINT);
             }
             if let Ok(entity) = player_hp_fg.single() {
                 flash(&mut commands, entity, PLAYER_HP_FG_COLOR, FLASH_COLOR);
@@ -199,7 +199,7 @@ pub(crate) fn handle_input(
                 continue;
             }
             if let Some((_, entity)) = enemy_glyph.iter().find(|(id, _)| id.0 == idx) {
-                flash(&mut commands, entity, ENEMY_GLYPH_COLOR, FLASH_COLOR);
+                flash(&mut commands, entity, GLYPH_BASE_TINT, GLYPH_FLASH_TINT);
             }
             if let Some((_, entity)) = enemy_hp_fg.iter().find(|(id, _)| id.0 == idx) {
                 flash(&mut commands, entity, ENEMY_HP_FG_COLOR, FLASH_COLOR);

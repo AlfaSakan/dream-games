@@ -8,8 +8,6 @@ pub(crate) const HP_BAR_WIDTH: f32 = TILE_SIZE * 0.9;
 pub(crate) const HP_BAR_HEIGHT: f32 = 4.0;
 pub(crate) const HP_BAR_Y_OFFSET: f32 = TILE_SIZE * 0.65;
 
-pub(crate) const PLAYER_GLYPH_COLOR: Color = Color::srgb(1.0, 0.9, 0.2);
-pub(crate) const ENEMY_GLYPH_COLOR: Color = Color::srgb(0.9, 0.2, 0.2);
 pub(crate) const PLAYER_HP_FG_COLOR: Color = Color::srgb(0.2, 0.9, 0.3);
 pub(crate) const ENEMY_HP_FG_COLOR: Color = Color::srgb(0.9, 0.2, 0.2);
 
@@ -17,6 +15,49 @@ pub(crate) const ENEMY_HP_FG_COLOR: Color = Color::srgb(0.9, 0.2, 0.2);
 /// owner takes damage, before it returns to its base colour.
 pub(crate) const FLASH_COLOR: Color = Color::WHITE;
 pub(crate) const FLASH_DURATION: f32 = 0.15;
+
+/// Base (untinted) sprite tint for a player/enemy atlas glyph — the tile
+/// texture itself supplies the visible color, so `WHITE` is a multiply
+/// identity that leaves it unchanged.
+pub(crate) const GLYPH_BASE_TINT: Color = Color::WHITE;
+/// Overbright tint used to flash a *textured* glyph sprite on a hit. A plain
+/// `Color::WHITE` tint would be a no-op multiply against the atlas texture's
+/// own colors (unlike the old plain-text glyphs, which `TextColor` painted
+/// directly) — values driven above 1.0 blow the multiplied result out toward
+/// white instead, since there is no HDR/bloom pass to otherwise clamp it.
+pub(crate) const GLYPH_FLASH_TINT: Color = Color::srgb(6.0, 6.0, 6.0);
+
+/// Grid layout of `assets/tiles/dungeon_tiles.png` (Kenney "Tiny Dungeon",
+/// CC0 — see `assets/tiles/CREDITS.txt`): 12x11 16px tiles, no spacing.
+pub(crate) const TILE_ATLAS_COLUMNS: u32 = 12;
+pub(crate) const TILE_ATLAS_ROWS: u32 = 11;
+pub(crate) const TILE_ATLAS_TILE_PX: u32 = 16;
+
+/// A staggered blue-grey brick tile (no brown bleeding through, unlike index
+/// 4's decorative corner-block variant, and less mechanical-looking than
+/// index 37's flat horizontal-stripe brick) — reads clearly as stone against
+/// the brown/tan floor tile while still looking like a proper brick wall
+/// when tiled.
+pub(crate) const WALL_TILE_INDEX: usize = 40;
+pub(crate) const FLOOR_TILE_INDEX: usize = 24;
+/// A stone-framed dungeon door — Tiny Dungeon has no literal staircase tile,
+/// and a doorway reads much more clearly as "the way to the next level" than
+/// index 50's generic hazard-stripe icon.
+pub(crate) const STAIRCASE_TILE_INDEX: usize = 45;
+pub(crate) const PLAYER_TILE_INDEX: usize = 96;
+pub(crate) const SKULKER_TILE_INDEX: usize = 120;
+pub(crate) const CRAWLER_TILE_INDEX: usize = 122;
+pub(crate) const STALKER_TILE_INDEX: usize = 111;
+pub(crate) const BRUTE_TILE_INDEX: usize = 109;
+pub(crate) const WARLORD_TILE_INDEX: usize = 98;
+
+/// The loaded `dungeon_tiles.png` spritesheet and its slice layout, shared by
+/// every tile/player/enemy sprite so each one only needs an index into it.
+#[derive(Resource)]
+pub(crate) struct TileAtlas {
+    pub(crate) image: Handle<Image>,
+    pub(crate) layout: Handle<TextureAtlasLayout>,
+}
 
 pub(crate) const DAMAGE_TEXT_COLOR: Color = Color::srgb(1.0, 0.25, 0.25);
 /// Reflected-damage number color (Thorns), distinct from a plain hit so a

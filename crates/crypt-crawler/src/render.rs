@@ -1,7 +1,11 @@
 use bevy::prelude::*;
 
-use crate::components::{HP_BAR_HEIGHT, HP_BAR_WIDTH, HP_BAR_Y_OFFSET, TILE_SIZE};
-use crate::game::{GameState, Tile};
+use crate::components::{
+    BRUTE_TILE_INDEX, CRAWLER_TILE_INDEX, FLOOR_TILE_INDEX, HP_BAR_HEIGHT, HP_BAR_WIDTH,
+    HP_BAR_Y_OFFSET, SKULKER_TILE_INDEX, STAIRCASE_TILE_INDEX, STALKER_TILE_INDEX, TILE_SIZE,
+    TileAtlas, WALL_TILE_INDEX, WARLORD_TILE_INDEX,
+};
+use crate::game::{EnemyArchetype, GameState, Tile};
 use crate::rewards::RarityTier;
 
 #[allow(clippy::cast_precision_loss)] // grid coords are tile counts, far below f32's 24-bit mantissa
@@ -30,11 +34,37 @@ pub(crate) fn rarity_color(rarity: RarityTier) -> Color {
     }
 }
 
-pub(crate) fn tile_glyph_and_color(tile: Tile) -> (&'static str, Color) {
+/// Index into `dungeon_tiles.png` (see `TileAtlas`) this tile is drawn with.
+pub(crate) fn tile_atlas_index(tile: Tile) -> usize {
     match tile {
-        Tile::Wall => ("#", Color::srgb(0.5, 0.5, 0.55)),
-        Tile::Floor => (".", Color::srgb(0.3, 0.3, 0.35)),
-        Tile::Staircase => (">", Color::srgb(0.9, 0.8, 0.2)),
+        Tile::Wall => WALL_TILE_INDEX,
+        Tile::Floor => FLOOR_TILE_INDEX,
+        Tile::Staircase => STAIRCASE_TILE_INDEX,
+    }
+}
+
+/// Index into `dungeon_tiles.png` this enemy archetype is drawn with.
+pub(crate) fn enemy_atlas_index(archetype: EnemyArchetype) -> usize {
+    match archetype {
+        EnemyArchetype::Skulker => SKULKER_TILE_INDEX,
+        EnemyArchetype::Crawler => CRAWLER_TILE_INDEX,
+        EnemyArchetype::Stalker => STALKER_TILE_INDEX,
+        EnemyArchetype::Brute => BRUTE_TILE_INDEX,
+        EnemyArchetype::Warlord => WARLORD_TILE_INDEX,
+    }
+}
+
+/// Builds a `TILE_SIZE`-square sprite showing atlas slice `index` from
+/// `tile_atlas`, tinted `Color::WHITE` (untinted — see `GLYPH_BASE_TINT`).
+pub(crate) fn atlas_sprite(tile_atlas: &TileAtlas, index: usize) -> Sprite {
+    Sprite {
+        image: tile_atlas.image.clone(),
+        custom_size: Some(Vec2::splat(TILE_SIZE)),
+        texture_atlas: Some(TextureAtlas {
+            layout: tile_atlas.layout.clone(),
+            index,
+        }),
+        ..default()
     }
 }
 

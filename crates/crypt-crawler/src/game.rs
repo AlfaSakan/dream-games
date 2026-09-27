@@ -145,8 +145,11 @@ impl EnemyArchetype {
         }
     }
 
-    /// The character the Bevy layer renders this archetype with. `Crawler`
-    /// keeps the `e` every enemy used to share.
+    /// A stable per-archetype identifier used to look up an archetype by
+    /// character in tests; no longer used for rendering (see
+    /// `render::enemy_atlas_index`) now that enemies draw from
+    /// `dungeon_tiles.png` instead of ASCII glyphs.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn glyph(self) -> &'static str {
         match self {
             EnemyArchetype::Skulker => "s",
