@@ -762,6 +762,7 @@ fn handle_restart_input(keyboard: Res<ButtonInput<KeyCode>>, mut level: ResMut<L
             level.state.player_min_damage,
             level.state.player_max_damage,
             level.state.player_hit_chance,
+            level.state.owned_skills.clone(),
         ),
         Status::Playing | Status::ChoosingReward => unreachable!("guarded above"),
     };

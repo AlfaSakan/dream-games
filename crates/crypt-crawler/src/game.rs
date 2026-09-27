@@ -44,6 +44,12 @@ const REWARD_RARITY_MAX_DEPTH: u32 = 15;
 const MAX_HP_MAGNITUDE: [i32; 4] = [2, 4, 7, 12];
 const DAMAGE_MAGNITUDE: [i32; 4] = [1, 2, 3, 5];
 const HIT_CHANCE_MAGNITUDE: [f64; 4] = [0.05, 0.10, 0.15, 0.25];
+/// Percentage of damage taken reflected onto the attacking enemy, per rarity
+/// — see `SkillCard::Thorns`.
+const THORNS_MAGNITUDE: [f64; 4] = [0.15, 0.25, 0.40, 0.60];
+/// Percentage of damage dealt returned to the player as healing, per rarity
+/// — see `SkillCard::Lifesteal`.
+const LIFESTEAL_MAGNITUDE: [f64; 4] = [0.10, 0.20, 0.30, 0.45];
 
 /// The depth a fresh run starts at.
 pub const STARTING_DEPTH: u32 = 1;
@@ -128,8 +134,8 @@ impl RarityTier {
 }
 
 /// The 3 Stat-Modifier Card templates offered on reaching the staircase.
-/// Always eligible and stack additively across repeated picks — unlike Skill
-/// Cards (out of scope for this ticket, see issue #19/#21).
+/// Always eligible and stack additively across repeated picks — unlike
+/// `SkillCard`, which is a one-time, non-stacking pick per run.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum StatModifierCard {
     MaxHp,
@@ -145,25 +151,69 @@ impl StatModifierCard {
     ];
 }
 
+/// The passive Skill Card templates. Unlike Stat-Modifier cards, each is a
+/// one-time, non-stacking pick — once owned (see `GameState::owned_skills`)
+/// it's excluded from all future offers for the rest of the run.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SkillCard {
+    /// Reflects a rarity-scaled percentage of damage the player takes back
+    /// onto the attacking enemy — see `THORNS_MAGNITUDE`.
+    Thorns,
+    /// Heals the player a rarity-scaled percentage of damage they deal,
+    /// capped at max HP — see `LIFESTEAL_MAGNITUDE`.
+    Lifesteal,
+}
+
+impl SkillCard {
+    const ALL: [SkillCard; 2] = [SkillCard::Thorns, SkillCard::Lifesteal];
+}
+
+/// A reward-offer template: either a stacking Stat-Modifier card or a
+/// one-time, non-stacking Skill Card.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RewardCardTemplate {
+    StatModifier(StatModifierCard),
+    Skill(SkillCard),
+}
+
+/// A Skill Card the player owns this run, with the magnitude it rolled when
+/// picked (its rarity at pick time — magnitude tables are re-read from this
+/// rather than storing the resolved percentage directly).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct OwnedSkill {
+    pub skill: SkillCard,
+    pub rarity: RarityTier,
+}
+
 /// A single offered reward-card slot: a template paired with its
 /// independently-rolled rarity for this offer.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct RewardCardOffer {
-    pub card: StatModifierCard,
+    pub card: RewardCardTemplate,
     pub rarity: RarityTier,
 }
 
 impl RewardCardOffer {
     /// Human-readable magnitude this offer would apply if picked, e.g.
-    /// `"+12 Max HP"` or `"+25% Hit Chance"`.
+    /// `"+12 Max HP"`, `"+25% Hit Chance"`, or `"Thorns (25%)"`.
     #[allow(clippy::cast_possible_truncation, clippy::cast_precision_loss)] // percentage values are small, exact multiples of 5
     pub fn magnitude_label(self) -> String {
         let idx = self.rarity.index();
         match self.card {
-            StatModifierCard::MaxHp => format!("+{} Max HP", MAX_HP_MAGNITUDE[idx]),
-            StatModifierCard::Damage => format!("+{} Damage", DAMAGE_MAGNITUDE[idx]),
-            StatModifierCard::HitChance => {
+            RewardCardTemplate::StatModifier(StatModifierCard::MaxHp) => {
+                format!("+{} Max HP", MAX_HP_MAGNITUDE[idx])
+            }
+            RewardCardTemplate::StatModifier(StatModifierCard::Damage) => {
+                format!("+{} Damage", DAMAGE_MAGNITUDE[idx])
+            }
+            RewardCardTemplate::StatModifier(StatModifierCard::HitChance) => {
                 format!("+{}% Hit Chance", (HIT_CHANCE_MAGNITUDE[idx] * 100.0).round() as i32)
+            }
+            RewardCardTemplate::Skill(SkillCard::Thorns) => {
+                format!("Thorns ({}%)", (THORNS_MAGNITUDE[idx] * 100.0).round() as i32)
+            }
+            RewardCardTemplate::Skill(SkillCard::Lifesteal) => {
+                format!("Lifesteal ({}%)", (LIFESTEAL_MAGNITUDE[idx] * 100.0).round() as i32)
             }
         }
     }
@@ -255,6 +305,11 @@ pub struct GameState {
     /// the staircase (`generate_next_level`), resets to `STARTING_DEPTH` on
     /// death/new run (`generate_level`).
     pub depth: u32,
+    /// Skill Cards owned this run, with each one's rolled rarity. Carried
+    /// forward across depths via `generate_next_level` exactly like
+    /// `player_hp`; wiped on death/new run (`generate_level`). Once a skill
+    /// is owned, `generate_reward_offer` never offers it again this run.
+    pub owned_skills: Vec<OwnedSkill>,
 }
 
 impl GameState {
@@ -349,6 +404,7 @@ pub fn generate_level(seed: u64) -> GameState {
         PLAYER_STARTING_MIN_DAMAGE,
         PLAYER_STARTING_MAX_DAMAGE,
         PLAYER_STARTING_HIT_CHANCE,
+        Vec::new(),
     )
 }
 
@@ -366,6 +422,7 @@ pub fn generate_next_level(
     player_min_damage: i32,
     player_max_damage: i32,
     player_hit_chance: f64,
+    owned_skills: Vec<OwnedSkill>,
 ) -> GameState {
     generate_dungeon(
         seed,
@@ -375,6 +432,7 @@ pub fn generate_next_level(
         player_min_damage,
         player_max_damage,
         player_hit_chance,
+        owned_skills,
     )
 }
 
@@ -387,6 +445,7 @@ fn generate_dungeon(
     player_min_damage: i32,
     player_max_damage: i32,
     player_hit_chance: f64,
+    owned_skills: Vec<OwnedSkill>,
 ) -> GameState {
     let width = GRID_WIDTH;
     let height = GRID_HEIGHT;
@@ -478,6 +537,7 @@ fn generate_dungeon(
         status: Status::Playing,
         reward_offer: None,
         depth,
+        owned_skills,
     }
 }
 
@@ -531,27 +591,40 @@ fn roll_rarity(weights: [f64; 4], rng: &mut impl Rng) -> RarityTier {
 }
 
 /// Draws a fresh 3-card reward offer for reaching the staircase at `depth`:
-/// the 3 Stat-Modifier templates in random order (so no template repeats
-/// within one offer — trivially true today since there are exactly 3), each
+/// 3 distinct templates drawn from the 3 (always-eligible) Stat-Modifier
+/// templates plus any Skill Card not already in `owned_skills`, each
 /// independently rolling a `RarityTier` from `depth`-scaled weights.
-pub fn generate_reward_offer(depth: u32, rng: &mut impl Rng) -> [RewardCardOffer; 3] {
+pub fn generate_reward_offer(
+    depth: u32,
+    owned_skills: &[OwnedSkill],
+    rng: &mut impl Rng,
+) -> [RewardCardOffer; 3] {
     let weights = rarity_weights_for_depth(depth);
-    let mut templates = StatModifierCard::ALL;
-    for i in (1..templates.len()).rev() {
+    let mut pool: Vec<RewardCardTemplate> = StatModifierCard::ALL
+        .into_iter()
+        .map(RewardCardTemplate::StatModifier)
+        .chain(
+            SkillCard::ALL
+                .into_iter()
+                .filter(|skill| !owned_skills.iter().any(|owned| owned.skill == *skill))
+                .map(RewardCardTemplate::Skill),
+        )
+        .collect();
+    for i in (1..pool.len()).rev() {
         let j = rng.gen_range(0..=i);
-        templates.swap(i, j);
+        pool.swap(i, j);
     }
     [
         RewardCardOffer {
-            card: templates[0],
+            card: pool[0],
             rarity: roll_rarity(weights, rng),
         },
         RewardCardOffer {
-            card: templates[1],
+            card: pool[1],
             rarity: roll_rarity(weights, rng),
         },
         RewardCardOffer {
-            card: templates[2],
+            card: pool[2],
             rarity: roll_rarity(weights, rng),
         },
     ]
@@ -584,21 +657,24 @@ fn apply_reward_pick(state: &GameState, slot: usize) -> GameState {
 
     let idx = picked.rarity.index();
     match picked.card {
-        StatModifierCard::MaxHp => {
+        RewardCardTemplate::StatModifier(StatModifierCard::MaxHp) => {
             let amount = MAX_HP_MAGNITUDE[idx];
             next.player_max_hp += amount;
             next.player_hp += amount;
         }
-        StatModifierCard::Damage => {
+        RewardCardTemplate::StatModifier(StatModifierCard::Damage) => {
             let amount = DAMAGE_MAGNITUDE[idx];
             next.player_min_damage += amount;
             next.player_max_damage += amount;
         }
-        StatModifierCard::HitChance => {
+        RewardCardTemplate::StatModifier(StatModifierCard::HitChance) => {
             // Clamped to 1.0 — `resolve_attack` feeds this straight into
             // `Rng::gen_bool`, which panics for any probability above 1.0,
             // and stacking picks would otherwise exceed it past a few picks.
             next.player_hit_chance = (next.player_hit_chance + HIT_CHANCE_MAGNITUDE[idx]).min(1.0);
+        }
+        RewardCardTemplate::Skill(skill) => {
+            next.owned_skills.push(OwnedSkill { skill, rarity: picked.rarity });
         }
     }
 
@@ -624,6 +700,20 @@ fn resolve_attack(
     } else {
         0
     }
+}
+
+/// Rarity of `skill` in `owned_skills`, or `None` if not owned.
+fn owned_skill_rarity(owned_skills: &[OwnedSkill], skill: SkillCard) -> Option<RarityTier> {
+    owned_skills
+        .iter()
+        .find(|owned| owned.skill == skill)
+        .map(|owned| owned.rarity)
+}
+
+/// Rounds `damage * percentage` to the nearest whole HP amount.
+#[allow(clippy::cast_possible_truncation, clippy::cast_precision_loss)] // damage is a small counter, far below f64's mantissa
+fn scale_damage(damage: i32, percentage: f64) -> i32 {
+    (f64::from(damage) * percentage).round() as i32
 }
 
 /// Moves one tile from `from` toward `to`, along whichever axis has the
@@ -701,6 +791,10 @@ fn resolve_turn(state: &GameState, direction: Direction, rng: &mut impl Rng) -> 
             state.player_hit_chance,
             rng,
         );
+        if let Some(rarity) = owned_skill_rarity(&state.owned_skills, SkillCard::Lifesteal) {
+            let healed = scale_damage(enemy.damage_taken, LIFESTEAL_MAGNITUDE[rarity.index()]);
+            next.player_hp = (next.player_hp + healed).min(next.player_max_hp);
+        }
     } else if state.is_walkable(candidate) {
         next.player = candidate;
     }
@@ -719,6 +813,14 @@ fn resolve_turn(state: &GameState, direction: Direction, rng: &mut impl Rng) -> 
             let damage =
                 resolve_attack(&mut next.player_hp, MIN_DAMAGE, MAX_DAMAGE, HIT_CHANCE, rng);
             next.player_damage_taken += damage;
+            if let Some(rarity) = owned_skill_rarity(&state.owned_skills, SkillCard::Thorns) {
+                let reflected = scale_damage(damage, THORNS_MAGNITUDE[rarity.index()]);
+                next.enemies[i].hp -= reflected;
+                // Accumulates rather than overwrites: this enemy may already
+                // carry damage_taken from the player's own bump-attack
+                // earlier this same turn.
+                next.enemies[i].damage_taken += reflected;
+            }
         } else if next.is_walkable(enemy_move)
             && !next
                 .enemies
@@ -733,7 +835,7 @@ fn resolve_turn(state: &GameState, direction: Direction, rng: &mut impl Rng) -> 
         next.status = Status::Died;
     } else if next.player == next.staircase {
         next.status = Status::ChoosingReward;
-        next.reward_offer = Some(generate_reward_offer(next.depth, rng));
+        next.reward_offer = Some(generate_reward_offer(next.depth, &next.owned_skills, rng));
     }
 
     next
@@ -881,6 +983,7 @@ mod tests {
             status: Status::Playing,
             reward_offer: None,
             depth: 1,
+            owned_skills: Vec::new(),
         }
     }
 
@@ -934,6 +1037,7 @@ mod tests {
             status: Status::Playing,
             reward_offer: None,
             depth: 1,
+            owned_skills: Vec::new(),
         };
         let before = state.player;
         let mut rng = StdRng::seed_from_u64(0);
@@ -965,6 +1069,7 @@ mod tests {
             status: Status::Playing,
             reward_offer: None,
             depth: 1,
+            owned_skills: Vec::new(),
         };
         for direction in [
             Direction::Up,
@@ -1181,6 +1286,7 @@ mod tests {
             status: Status::Playing,
             reward_offer: None,
             depth: 1,
+            owned_skills: Vec::new(),
         };
         let seed = (0..1000u64)
             .find(|&seed| {
@@ -1222,6 +1328,7 @@ mod tests {
             status: Status::Playing,
             reward_offer: None,
             depth: 1,
+            owned_skills: Vec::new(),
         }
     }
 
@@ -1266,6 +1373,7 @@ mod tests {
             status: Status::Playing,
             reward_offer: None,
             depth: 1,
+            owned_skills: Vec::new(),
         };
         let seed = (0..1000u64)
             .find(|&seed| {
@@ -1312,6 +1420,7 @@ mod tests {
             status: Status::Died,
             reward_offer: None,
             depth: 1,
+            owned_skills: Vec::new(),
         };
         let mut rng = StdRng::seed_from_u64(0);
         let next = step(&state, PlayerAction::Move(Direction::Left), &mut rng);
@@ -1343,6 +1452,7 @@ mod tests {
             base.player_min_damage,
             base.player_max_damage,
             base.player_hit_chance,
+            base.owned_skills.clone(),
         );
         assert_eq!(next.depth, base.depth + 1);
     }
@@ -1357,6 +1467,7 @@ mod tests {
             PLAYER_STARTING_MIN_DAMAGE,
             PLAYER_STARTING_MAX_DAMAGE,
             PLAYER_STARTING_HIT_CHANCE,
+            Vec::new(),
         );
         assert_eq!(next.player_hp, 7);
     }
@@ -1375,7 +1486,7 @@ mod tests {
 
     #[test]
     fn generate_next_level_carries_forward_player_combat_stats() {
-        let next = generate_next_level(1, 2, PLAYER_STARTING_HP, 20, 3, 9, 0.5);
+        let next = generate_next_level(1, 2, PLAYER_STARTING_HP, 20, 3, 9, 0.5, Vec::new());
         assert_eq!(next.player_max_hp, 20);
         assert_eq!(next.player_min_damage, 3);
         assert_eq!(next.player_max_damage, 9);
@@ -1450,6 +1561,7 @@ mod tests {
                     PLAYER_STARTING_MIN_DAMAGE,
                     PLAYER_STARTING_MAX_DAMAGE,
                     PLAYER_STARTING_HIT_CHANCE,
+                    Vec::new(),
                 );
                 for enemy in &state.enemies {
                     assert_eq!(enemy.max_hp, expected);
@@ -1493,6 +1605,7 @@ mod tests {
             status: Status::Playing,
             reward_offer: None,
             depth: 1,
+            owned_skills: Vec::new(),
         };
         let mut both_hit_in_one_turn = false;
         for seed in 0..2000u64 {
@@ -1548,6 +1661,7 @@ mod tests {
             status: Status::Playing,
             reward_offer: None,
             depth: 1,
+            owned_skills: Vec::new(),
         };
         // Player can't move (blocked by the wall boundary above), isolating
         // the enemy chase phase from any player-movement side effect.
@@ -1560,28 +1674,156 @@ mod tests {
     }
 
     #[test]
-    fn reward_offer_always_has_three_distinct_stat_modifier_cards() {
+    fn reward_offer_always_has_three_distinct_templates() {
         for depth in [1u32, 8, 15, 30] {
             for seed in 0..500u64 {
                 let mut rng = StdRng::seed_from_u64(seed);
-                let offer = generate_reward_offer(depth, &mut rng);
-                let mut cards = offer.map(|slot| slot.card);
-                cards.sort_by_key(|card| match card {
-                    StatModifierCard::MaxHp => 0,
-                    StatModifierCard::Damage => 1,
-                    StatModifierCard::HitChance => 2,
-                });
-                assert_eq!(
-                    cards,
-                    [
-                        StatModifierCard::MaxHp,
-                        StatModifierCard::Damage,
-                        StatModifierCard::HitChance
-                    ],
-                    "depth {depth} seed {seed} produced a duplicate or missing template"
+                let offer = generate_reward_offer(depth, &[], &mut rng);
+                let cards = offer.map(|slot| slot.card);
+                assert_ne!(cards[0], cards[1], "depth {depth} seed {seed} duplicated a template");
+                assert_ne!(cards[0], cards[2], "depth {depth} seed {seed} duplicated a template");
+                assert_ne!(cards[1], cards[2], "depth {depth} seed {seed} duplicated a template");
+            }
+        }
+    }
+
+    #[test]
+    fn reward_offer_never_includes_an_already_owned_skill() {
+        let owned = [OwnedSkill {
+            skill: SkillCard::Thorns,
+            rarity: RarityTier::Common,
+        }];
+        for seed in 0..500u64 {
+            let mut rng = StdRng::seed_from_u64(seed);
+            let offer = generate_reward_offer(1, &owned, &mut rng);
+            for slot in offer {
+                assert_ne!(
+                    slot.card,
+                    RewardCardTemplate::Skill(SkillCard::Thorns),
+                    "seed {seed} re-offered an already-owned skill"
                 );
             }
         }
+    }
+
+    #[test]
+    fn picking_a_skill_card_records_it_as_owned_and_excludes_it_from_later_offers() {
+        let mut state = staircase_adjacent_state();
+        state.status = Status::ChoosingReward;
+        state.reward_offer = Some([
+            RewardCardOffer {
+                card: RewardCardTemplate::Skill(SkillCard::Thorns),
+                rarity: RarityTier::Rare,
+            },
+            RewardCardOffer {
+                card: RewardCardTemplate::StatModifier(StatModifierCard::MaxHp),
+                rarity: RarityTier::Common,
+            },
+            RewardCardOffer {
+                card: RewardCardTemplate::StatModifier(StatModifierCard::Damage),
+                rarity: RarityTier::Common,
+            },
+        ]);
+        let mut rng = StdRng::seed_from_u64(0);
+        let next = step(&state, PlayerAction::PickReward(0), &mut rng);
+        assert_eq!(
+            next.owned_skills,
+            vec![OwnedSkill {
+                skill: SkillCard::Thorns,
+                rarity: RarityTier::Rare
+            }]
+        );
+
+        for seed in 0..500u64 {
+            let mut rng = StdRng::seed_from_u64(seed);
+            let offer = generate_reward_offer(next.depth, &next.owned_skills, &mut rng);
+            for slot in offer {
+                assert_ne!(slot.card, RewardCardTemplate::Skill(SkillCard::Thorns));
+            }
+        }
+    }
+
+    #[test]
+    fn thorns_reflects_the_rarity_scaled_percentage_of_damage_taken() {
+        // Default corridor: player at x=1, enemy at x=3 (distance 2). Moving
+        // right leaves the enemy exactly one tile from the player's new
+        // position, so its chase step resolves as a bump-attack rather than
+        // a move — isolating enemy-to-player damage with no player-dealt
+        // damage this turn (see `enemy_bump_attacking_the_player_never_moves_the_enemy_onto_the_player`).
+        let mut state = corridor_state();
+        state.enemies[0].hp = 100;
+        state.enemies[0].max_hp = 100;
+        state.owned_skills = vec![OwnedSkill {
+            skill: SkillCard::Thorns,
+            rarity: RarityTier::Rare, // 25%
+        }];
+
+        let seed = (0..1000u64)
+            .find(|&seed| {
+                let mut rng = StdRng::seed_from_u64(seed);
+                let next = step(&state, PlayerAction::Move(Direction::Right), &mut rng);
+                next.player_damage_taken > 0
+            })
+            .expect("expected at least one seed to land an enemy hit");
+
+        let mut rng = StdRng::seed_from_u64(seed);
+        let next = step(&state, PlayerAction::Move(Direction::Right), &mut rng);
+        let damage_taken = next.player_damage_taken;
+        assert!(damage_taken > 0);
+        let expected_reflected = scale_damage(damage_taken, THORNS_MAGNITUDE[RarityTier::Rare.index()]);
+        assert_eq!(next.enemies[0].hp, 100 - expected_reflected);
+        assert_eq!(
+            next.enemies[0].damage_taken, expected_reflected,
+            "reflected damage must be reported as damage_taken too, so the enemy's hit-feedback (flash/floating number) fires"
+        );
+    }
+
+    #[test]
+    fn lifesteal_heals_the_rarity_scaled_percentage_of_damage_dealt_capped_at_max_hp() {
+        // The enemy's HP exactly equals the player's guaranteed hit damage,
+        // so it dies on this bump-attack and never retaliates — isolating
+        // player-to-enemy damage (and the lifesteal heal it triggers) from
+        // any enemy counter-attack the same turn.
+        let mut state = corridor_state();
+        state.enemies[0].position = Position { x: 2, y: 0 }; // adjacent to the player
+        state.enemies[0].hp = 10;
+        state.enemies[0].max_hp = 100;
+        state.player_hp = 5;
+        state.player_max_hp = PLAYER_STARTING_HP;
+        state.player_min_damage = 10;
+        state.player_max_damage = 10;
+        state.player_hit_chance = 1.0;
+        state.owned_skills = vec![OwnedSkill {
+            skill: SkillCard::Lifesteal,
+            rarity: RarityTier::Rare, // 20%
+        }];
+
+        let mut rng = StdRng::seed_from_u64(0);
+        let next = step(&state, PlayerAction::Move(Direction::Right), &mut rng);
+        assert_eq!(next.enemies[0].damage_taken, 10);
+        assert_eq!(next.enemies[0].hp, 0);
+        let expected_heal = scale_damage(10, LIFESTEAL_MAGNITUDE[RarityTier::Rare.index()]);
+        assert_eq!(next.player_hp, (5 + expected_heal).min(PLAYER_STARTING_HP));
+
+        // Now with the player already near full HP, healing must not exceed max_hp.
+        let mut near_full = state;
+        near_full.player_hp = PLAYER_STARTING_HP - 1;
+        let mut rng = StdRng::seed_from_u64(0);
+        let capped = step(&near_full, PlayerAction::Move(Direction::Right), &mut rng);
+        assert_eq!(capped.player_hp, PLAYER_STARTING_HP);
+    }
+
+    #[test]
+    fn owned_skills_are_absent_after_a_death_triggered_generate_level() {
+        let mut state = generate_level(0);
+        state.owned_skills = vec![OwnedSkill {
+            skill: SkillCard::Thorns,
+            rarity: RarityTier::Legendary,
+        }];
+        assert!(!state.owned_skills.is_empty());
+
+        let fresh = generate_level(0);
+        assert!(fresh.owned_skills.is_empty());
     }
 
     /// Counts how many of `N` seeded rolls at `depth` land each rarity tier,
@@ -1653,11 +1895,11 @@ mod tests {
         state.status = Status::ChoosingReward;
         state.reward_offer = Some([
             RewardCardOffer {
-                card: StatModifierCard::HitChance,
+                card: RewardCardTemplate::StatModifier(StatModifierCard::HitChance),
                 rarity: RarityTier::Legendary,
             },
-            RewardCardOffer { card: StatModifierCard::MaxHp, rarity: RarityTier::Common },
-            RewardCardOffer { card: StatModifierCard::Damage, rarity: RarityTier::Common },
+            RewardCardOffer { card: RewardCardTemplate::StatModifier(StatModifierCard::MaxHp), rarity: RarityTier::Common },
+            RewardCardOffer { card: RewardCardTemplate::StatModifier(StatModifierCard::Damage), rarity: RarityTier::Common },
         ]);
 
         let mut rng = StdRng::seed_from_u64(0);
@@ -1688,9 +1930,9 @@ mod tests {
             let mut state = staircase_adjacent_state();
             state.status = Status::ChoosingReward;
             state.reward_offer = Some([
-                RewardCardOffer { card: StatModifierCard::MaxHp, rarity },
-                RewardCardOffer { card: StatModifierCard::Damage, rarity },
-                RewardCardOffer { card: StatModifierCard::HitChance, rarity },
+                RewardCardOffer { card: RewardCardTemplate::StatModifier(StatModifierCard::MaxHp), rarity },
+                RewardCardOffer { card: RewardCardTemplate::StatModifier(StatModifierCard::Damage), rarity },
+                RewardCardOffer { card: RewardCardTemplate::StatModifier(StatModifierCard::HitChance), rarity },
             ]);
 
             let mut rng = StdRng::seed_from_u64(0);
@@ -1724,9 +1966,9 @@ mod tests {
         let mut state = staircase_adjacent_state();
         state.status = Status::ChoosingReward;
         state.reward_offer = Some([
-            RewardCardOffer { card: StatModifierCard::MaxHp, rarity: RarityTier::Common },
-            RewardCardOffer { card: StatModifierCard::Damage, rarity: RarityTier::Common },
-            RewardCardOffer { card: StatModifierCard::HitChance, rarity: RarityTier::Common },
+            RewardCardOffer { card: RewardCardTemplate::StatModifier(StatModifierCard::MaxHp), rarity: RarityTier::Common },
+            RewardCardOffer { card: RewardCardTemplate::StatModifier(StatModifierCard::Damage), rarity: RarityTier::Common },
+            RewardCardOffer { card: RewardCardTemplate::StatModifier(StatModifierCard::HitChance), rarity: RarityTier::Common },
         ]);
         let mut rng = StdRng::seed_from_u64(0);
         let next = step(&state, PlayerAction::PickReward(0), &mut rng);
@@ -1740,12 +1982,12 @@ mod tests {
         state.status = Status::ChoosingReward;
         state.reward_offer = Some([
             RewardCardOffer {
-                card: StatModifierCard::Damage,
+                card: RewardCardTemplate::StatModifier(StatModifierCard::Damage),
                 rarity: RarityTier::Common,
             },
-            RewardCardOffer { card: StatModifierCard::MaxHp, rarity: RarityTier::Common },
+            RewardCardOffer { card: RewardCardTemplate::StatModifier(StatModifierCard::MaxHp), rarity: RarityTier::Common },
             RewardCardOffer {
-                card: StatModifierCard::HitChance,
+                card: RewardCardTemplate::StatModifier(StatModifierCard::HitChance),
                 rarity: RarityTier::Common,
             },
         ]);
@@ -1762,12 +2004,12 @@ mod tests {
         second_offer_state.status = Status::ChoosingReward;
         second_offer_state.reward_offer = Some([
             RewardCardOffer {
-                card: StatModifierCard::Damage,
+                card: RewardCardTemplate::StatModifier(StatModifierCard::Damage),
                 rarity: RarityTier::Common,
             },
-            RewardCardOffer { card: StatModifierCard::MaxHp, rarity: RarityTier::Common },
+            RewardCardOffer { card: RewardCardTemplate::StatModifier(StatModifierCard::MaxHp), rarity: RarityTier::Common },
             RewardCardOffer {
-                card: StatModifierCard::HitChance,
+                card: RewardCardTemplate::StatModifier(StatModifierCard::HitChance),
                 rarity: RarityTier::Common,
             },
         ]);
@@ -1784,10 +2026,10 @@ mod tests {
         let mut state = staircase_adjacent_state();
         state.status = Status::ChoosingReward;
         let offer = [
-            RewardCardOffer { card: StatModifierCard::MaxHp, rarity: RarityTier::Common },
-            RewardCardOffer { card: StatModifierCard::Damage, rarity: RarityTier::Common },
+            RewardCardOffer { card: RewardCardTemplate::StatModifier(StatModifierCard::MaxHp), rarity: RarityTier::Common },
+            RewardCardOffer { card: RewardCardTemplate::StatModifier(StatModifierCard::Damage), rarity: RarityTier::Common },
             RewardCardOffer {
-                card: StatModifierCard::HitChance,
+                card: RewardCardTemplate::StatModifier(StatModifierCard::HitChance),
                 rarity: RarityTier::Common,
             },
         ];
@@ -1804,10 +2046,10 @@ mod tests {
         let mut state = staircase_adjacent_state();
         state.status = Status::ChoosingReward;
         state.reward_offer = Some([
-            RewardCardOffer { card: StatModifierCard::MaxHp, rarity: RarityTier::Common },
-            RewardCardOffer { card: StatModifierCard::Damage, rarity: RarityTier::Common },
+            RewardCardOffer { card: RewardCardTemplate::StatModifier(StatModifierCard::MaxHp), rarity: RarityTier::Common },
+            RewardCardOffer { card: RewardCardTemplate::StatModifier(StatModifierCard::Damage), rarity: RarityTier::Common },
             RewardCardOffer {
-                card: StatModifierCard::HitChance,
+                card: RewardCardTemplate::StatModifier(StatModifierCard::HitChance),
                 rarity: RarityTier::Common,
             },
         ]);
