@@ -1,10 +1,11 @@
 use bevy::prelude::*;
 
 use crate::components::{
-    DAMAGE_TEXT_COLOR, DAMAGE_TEXT_DURATION, DAMAGE_TEXT_FONT_SIZE, DEPTH_HUD_PANEL_FILL_COLOR,
-    DEPTH_HUD_PANEL_HEIGHT, DEPTH_HUD_PANEL_WIDTH, DepthHud, DepthHudPanel, ENEMY_HP_FG_COLOR,
-    EnemyGlyph, EnemyHpBarBg, EnemyHpBarFg, EnemyId, FLOATING_TEXT_CAP, FloatingDamageText,
-    HP_BAR_HEIGHT, HP_BAR_WIDTH, HP_BAR_Y_OFFSET, Level, OWNED_SKILL_HUD_LINE_HEIGHT,
+    AudioAssets, DAMAGE_TEXT_COLOR, DAMAGE_TEXT_DURATION, DAMAGE_TEXT_FONT_SIZE,
+    DEPTH_HUD_PANEL_FILL_COLOR, DEPTH_HUD_PANEL_HEIGHT, DEPTH_HUD_PANEL_WIDTH, DepthHud,
+    DepthHudPanel, ENEMY_HP_FG_COLOR, EnemyGlyph, EnemyHpBarBg, EnemyHpBarFg, EnemyId,
+    FLOATING_TEXT_CAP, FloatingDamageText, HP_BAR_HEIGHT, HP_BAR_WIDTH, HP_BAR_Y_OFFSET, Level,
+    OWNED_SKILL_HUD_LINE_HEIGHT,
     OWNED_SKILL_HUD_PANEL_HEIGHT, OWNED_SKILL_HUD_PANEL_WIDTH, OwnedSkillHud, OwnedSkillHudPanel,
     OwnedSkillHudPanelBorder, PANEL_BORDER_COLOR, PANEL_BORDER_INSET, PLAYER_HP_FG_COLOR,
     PLAYER_TILE_INDEX, PlayerGlyph, PlayerHpBarBg, PlayerHpBarFg, REWARD_CARD_HEADER_OFFSET,
@@ -40,6 +41,34 @@ pub(crate) fn setup_tile_atlas(
         None,
     ));
     commands.insert_resource(TileAtlas { image, layout });
+}
+
+/// Loads every BGM/SFX clip under `assets/audio/` (see `CREDITS.txt` there)
+/// and inserts the result as the `AudioAssets` resource, mirroring
+/// `setup_tile_atlas`. Must run before `spawn_bgm` and before any system that
+/// plays a sound off `Res<AudioAssets>`.
+#[allow(clippy::needless_pass_by_value)] // Bevy systems require Res<T> by value, not &Res<T>
+pub(crate) fn setup_audio_assets(mut commands: Commands, asset_server: Res<AssetServer>) {
+    commands.insert_resource(AudioAssets {
+        music_dungeon_theme: asset_server.load("audio/music/dungeon_theme.mp3"),
+        sfx_attack_hit: asset_server.load("audio/sfx/attack_hit.mp3"),
+        sfx_enemy_death: asset_server.load("audio/sfx/enemy_death.mp3"),
+        sfx_player_damage: asset_server.load("audio/sfx/player_damage.mp3"),
+        sfx_player_death: asset_server.load("audio/sfx/player_death.mp3"),
+        sfx_item_pickup: asset_server.load("audio/sfx/item_pickup.mp3"),
+        sfx_level_up: asset_server.load("audio/sfx/level_up.mp3"),
+        sfx_ui_select: asset_server.load("audio/sfx/ui_select.mp3"),
+    });
+}
+
+/// Starts the looping dungeon BGM once at startup. Runs after
+/// `setup_audio_assets` (see `main.rs`'s `.chain()`'d Startup ordering).
+#[allow(clippy::needless_pass_by_value)] // Bevy systems require Res<T> by value, not &Res<T>
+pub(crate) fn spawn_bgm(mut commands: Commands, audio: Res<AudioAssets>) {
+    commands.spawn((
+        AudioPlayer(audio.music_dungeon_theme.clone()),
+        PlaybackSettings::LOOP,
+    ));
 }
 
 /// Spawns a two-layer bordered panel: a full-size `border_marker` sprite in

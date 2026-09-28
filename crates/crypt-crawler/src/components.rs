@@ -59,6 +59,21 @@ pub(crate) struct TileAtlas {
     pub(crate) layout: Handle<TextureAtlasLayout>,
 }
 
+/// Every loaded sound handle, shared by the BGM-start system and every SFX
+/// trigger — see `assets/audio/CREDITS.txt`. Mirrors `TileAtlas`: loaded once
+/// by `setup_audio_assets` and read (never mutated) everywhere else.
+#[derive(Resource)]
+pub(crate) struct AudioAssets {
+    pub(crate) music_dungeon_theme: Handle<AudioSource>,
+    pub(crate) sfx_attack_hit: Handle<AudioSource>,
+    pub(crate) sfx_enemy_death: Handle<AudioSource>,
+    pub(crate) sfx_player_damage: Handle<AudioSource>,
+    pub(crate) sfx_player_death: Handle<AudioSource>,
+    pub(crate) sfx_item_pickup: Handle<AudioSource>,
+    pub(crate) sfx_level_up: Handle<AudioSource>,
+    pub(crate) sfx_ui_select: Handle<AudioSource>,
+}
+
 pub(crate) const DAMAGE_TEXT_COLOR: Color = Color::srgb(1.0, 0.25, 0.25);
 /// Reflected-damage number color (Thorns), distinct from a plain hit so a
 /// reflected tick reads differently from the attack that provoked it.
