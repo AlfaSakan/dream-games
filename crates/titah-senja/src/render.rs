@@ -1,13 +1,17 @@
 use bevy::prelude::*;
 
-use crate::components::{Level, ResourceHud};
-use crate::game::GridPosition;
+use crate::components::{Level, ResourceHud, SelectedTowerKind, TowerSprite};
+use crate::game::{GridPosition, MAX_TOWER_TIER, PlacedTower, TowerKind, TowerStats, tower_stats};
 
 pub const TILE_SIZE: f32 = 48.0;
 
 const BUILDABLE_COLOR: Color = Color::srgb(0.25, 0.3, 0.22);
 const PATH_COLOR: Color = Color::srgb(0.55, 0.42, 0.24);
+const TOMBAK_COLOR: Color = Color::srgb(0.85, 0.35, 0.25);
+const PEMANAH_COLOR: Color = Color::srgb(0.35, 0.6, 0.9);
 const CELL_GAP: f32 = 2.0;
+/// Towers draw above the grid cells but below the HUD text.
+const TOWER_Z: f32 = 1.0;
 
 pub fn spawn_camera(mut commands: Commands) {
     commands.spawn(Camera2d);
@@ -26,10 +30,58 @@ fn cell_to_world(position: GridPosition, grid_width: i32, grid_height: i32) -> V
     )
 }
 
+/// The inverse of [`cell_to_world`]: which grid cell a world-space point
+/// falls in, or `None` when it lands off the grid. Used to turn a click into
+/// the `GridPosition` handed to `GameState::place_tower`.
+#[allow(clippy::cast_precision_loss)] // grid coords are tile counts, far below f32's mantissa
+#[allow(clippy::cast_possible_truncation)] // bounds-checked against the grid immediately below
+pub fn world_to_cell(world: Vec2, grid_width: i32, grid_height: i32) -> Option<GridPosition> {
+    let origin_x = -(grid_width as f32) * TILE_SIZE / 2.0 + TILE_SIZE / 2.0;
+    let origin_y = (grid_height as f32) * TILE_SIZE / 2.0 - TILE_SIZE / 2.0;
+    let x = ((world.x - origin_x) / TILE_SIZE).round();
+    let y = ((origin_y - world.y) / TILE_SIZE).round();
+    if x < 0.0 || y < 0.0 || x >= grid_width as f32 || y >= grid_height as f32 {
+        return None;
+    }
+    Some(GridPosition {
+        x: x as i32,
+        y: y as i32,
+    })
+}
+
+fn tower_color(kind: TowerKind) -> Color {
+    match kind {
+        TowerKind::MenaraTombak => TOMBAK_COLOR,
+        TowerKind::MenaraPemanah => PEMANAH_COLOR,
+    }
+}
+
+/// Placeholder tower art: a colored quad per archetype that grows with the
+/// tower's tier, in the same solid-`Sprite` idiom as the grid cells.
+pub(crate) fn spawn_tower_sprite(
+    commands: &mut Commands,
+    tower: &PlacedTower,
+    state_size: (i32, i32),
+) {
+    let (grid_width, grid_height) = state_size;
+    let tier_scale = 0.4 + 0.2 * f32::from(tower.tier.min(MAX_TOWER_TIER));
+    let mut translation = cell_to_world(tower.position, grid_width, grid_height);
+    translation.z = TOWER_Z;
+    commands.spawn((
+        Sprite {
+            color: tower_color(tower.kind),
+            custom_size: Some(Vec2::splat((TILE_SIZE - CELL_GAP) * tier_scale)),
+            ..default()
+        },
+        Transform::from_translation(translation),
+        TowerSprite,
+    ));
+}
+
 /// Renders every grid cell as a placeholder colored `Sprite` quad — path
 /// cells one color, buildable ground another — per the ticket's
-/// no-ASCII-glyphs decision. Tower/enemy sprites are added by later
-/// tickets (#34, #36) once those lists stop being empty.
+/// no-ASCII-glyphs decision. Towers are drawn on top by `sync_towers`;
+/// enemy sprites arrive with the enemy wave ticket (#36).
 #[allow(clippy::needless_pass_by_value)] // Bevy systems require Res<T> by value, not &Res<T>
 pub fn spawn_level(mut commands: Commands, level: Res<Level>) {
     let state = &level.state;
@@ -61,10 +113,10 @@ pub fn spawn_level(mut commands: Commands, level: Res<Level>) {
 /// `GameState` (`sync_hud` keeps it in sync once those values change).
 #[allow(clippy::needless_pass_by_value)] // Bevy systems require Res<T> by value, not &Res<T>
 #[allow(clippy::cast_precision_loss)] // grid_height is a tile count, far below f32's mantissa
-pub fn spawn_hud(mut commands: Commands, level: Res<Level>) {
+pub fn spawn_hud(mut commands: Commands, level: Res<Level>, selected: Res<SelectedTowerKind>) {
     let state = &level.state;
     commands.spawn((
-        Text2d::new(hud_text(state.emas, state.nyawa_rakyat)),
+        Text2d::new(hud_text(state.emas, state.nyawa_rakyat, selected.kind)),
         TextFont {
             font_size: TILE_SIZE * 0.5,
             ..default()
@@ -79,6 +131,21 @@ pub fn spawn_hud(mut commands: Commands, level: Res<Level>) {
     ));
 }
 
-pub(crate) fn hud_text(emas: u32, nyawa_rakyat: u32) -> String {
-    format!("Emas: {emas}   Nyawa Rakyat: {nyawa_rakyat}")
+pub(crate) fn hud_text(emas: u32, nyawa_rakyat: u32, selected: TowerKind) -> String {
+    let name = tower_kind_label(selected);
+    let cost = selected.place_cost();
+    // Tier-1 numbers, so the panel stand-in shows what a fresh tower buys.
+    let TowerStats { damage, range } = tower_stats(selected, 1);
+    format!(
+        "Emas: {emas}   Nyawa Rakyat: {nyawa_rakyat}   \
+         [1/2] {name} ({cost} Emas, dmg {damage}, range {range})   \
+         click=build/upgrade  shift+click=sell"
+    )
+}
+
+pub(crate) fn tower_kind_label(kind: TowerKind) -> &'static str {
+    match kind {
+        TowerKind::MenaraTombak => "Menara Tombak",
+        TowerKind::MenaraPemanah => "Menara Pemanah",
+    }
 }
