@@ -1,0 +1,33 @@
+[package]
+name = "titah-senja"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+# default-features = false + this explicit list avoids the idle-CPU/~250MB
+# idle-memory regressions already root-caused for crypt-crawler (see this
+# repo's CLAUDE.md) from Bevy's full default feature set (audio, gamepad,
+# 3D/PBR, UI/a11y) that this 2D grid game never uses.
+bevy = { version = "0.16.1", default-features = false, features = [
+    "bevy_asset",
+    "bevy_winit",
+    "bevy_render",
+    "bevy_core_pipeline",
+    "bevy_sprite",
+    "bevy_text",
+    "default_font",
+    "multi_threaded",
+    "x11",
+    # wasm render backend. Dropping Bevy's default features also drops this,
+    # and without it wgpu has no backend feature compiled in for wasm32 and
+    # panics on startup. Native builds are unaffected.
+    "webgl2",
+] }
+bevy_framepace = "0.19"
+
+[features]
+dev = ["bevy/dynamic_linking"]
