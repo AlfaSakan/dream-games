@@ -47,21 +47,35 @@ pub fn handle_grid_click(
         return;
     };
 
-    let state = &mut level.state;
-    let Some(cell) = world_to_cell(world, state.grid_width, state.grid_height) else {
+    let Some(cell) = world_to_cell(world, level.state.grid_width, level.state.grid_height) else {
         return;
     };
 
     let selling = keys.pressed(KeyCode::ShiftLeft) || keys.pressed(KeyCode::ShiftRight);
+    let occupied = level.state.tower_at(cell).is_some();
 
     // Every rejection leaves `GameState` untouched, so a rejected click needs
     // no undo here — the unchanged grid/HUD *is* the feedback. Surfacing the
     // `TowerActionError` to the player belongs with the real tower panel UI.
-    if state.tower_at(cell).is_none() {
-        let _ = state.place_tower(cell, selected.kind);
-    } else if selling {
-        let _ = state.sell_tower(cell);
+    //
+    // `bypass_change_detection` matters here: calling any of the three core
+    // functions through a plain `&mut` trips `ResMut`'s `DerefMut` and marks
+    // `Level` changed even when the call returns `Err` and mutates nothing,
+    // which would make `sync_towers`/`sync_hud` rebuild on every no-op click.
+    // We mark it changed ourselves, only on an actual mutation.
+    let state = &mut level.bypass_change_detection().state;
+    let mutated = if selling {
+        // Shift+click only makes sense on an existing tower; on an empty
+        // cell there is nothing to sell, so it's a no-op rather than
+        // falling through to placement.
+        occupied && state.sell_tower(cell).is_ok()
+    } else if occupied {
+        state.upgrade_tower(cell).is_ok()
     } else {
-        let _ = state.upgrade_tower(cell);
+        state.place_tower(cell, selected.kind).is_ok()
+    };
+
+    if mutated {
+        level.set_changed();
     }
 }
