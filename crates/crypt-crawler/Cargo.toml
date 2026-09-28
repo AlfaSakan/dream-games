@@ -21,6 +21,11 @@ bevy = { version = "0.16.1", default-features = false, features = [
     "mp3",
     "multi_threaded",
     "x11",
+    # wasm render backend. Dropping Bevy's default features also drops this, and
+    # without it wgpu has no backend compiled in for wasm32 and panics on startup
+    # ("No wgpu backend feature that is implemented for the target platform was
+    # enabled"). Native builds are unaffected.
+    "webgl2",
 ] }
 bevy_framepace = "0.19"
 rand = { workspace = true }

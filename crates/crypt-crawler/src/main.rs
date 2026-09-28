@@ -44,6 +44,13 @@ fn main() {
         .add_plugins(DefaultPlugins.set(WindowPlugin {
             primary_window: Some(Window {
                 title: "Crypt Crawler".into(),
+                // The camera is unscaled, so the window has to be at least as
+                // large as the world it draws: GRID_WIDTH x GRID_HEIGHT tiles
+                // plus the Depth/skill HUD spawned above the grid. Bevy's
+                // 1280x720 default is ~40px too short vertically and clips the
+                // HUD off the top edge (on the web the canvas is pinned to this
+                // size too, so the embed inherits the same crop).
+                resolution: bevy::window::WindowResolution::new(1280.0, 800.0),
                 // bevy_framepace is the single frame-pacing authority below;
                 // leaving VSync on here would fight it and cause stutter.
                 present_mode: bevy::window::PresentMode::AutoNoVsync,
