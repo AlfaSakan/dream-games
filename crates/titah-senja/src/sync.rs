@@ -1,7 +1,7 @@
 use bevy::prelude::*;
 
-use crate::components::{Level, ResourceHud, SelectedTowerKind, TowerSprite};
-use crate::render::{hud_text, spawn_tower_sprite};
+use crate::components::{EnemySprite, Level, ResourceHud, SelectedTowerKind, TowerSprite};
+use crate::render::{hud_text, spawn_enemy_sprite, spawn_tower_sprite};
 
 /// Keeps the Emas/Nyawa Rakyat HUD text in sync with `GameState`, and with
 /// which Tower Archetype is currently selected for placement.
@@ -17,7 +17,7 @@ pub fn sync_hud(
     let Ok(mut text) = query.single_mut() else {
         return;
     };
-    text.0 = hud_text(level.state.emas, level.state.nyawa_rakyat, selected.kind);
+    text.0 = hud_text(&level.state, selected.kind);
 }
 
 /// Redraws the tower sprites whenever `GameState.towers` changes. Placement,
@@ -39,5 +39,34 @@ pub fn sync_towers(
     let state = &level.state;
     for tower in &state.towers {
         spawn_tower_sprite(&mut commands, tower, (state.grid_width, state.grid_height));
+    }
+}
+
+/// Redraws enemy sprites whenever `GameState` changes. Reuses
+/// `sync_towers`'s despawn-everything-and-respawn pattern: `advance_tick`
+/// is driven at the fixed `TICK_DURATION_SECS` (0.5s) rate rather than
+/// every render frame, so this runs at most twice a second (plus on player
+/// actions) — the same order of magnitude `sync_towers` already accepts,
+/// not a per-frame cost.
+#[allow(clippy::needless_pass_by_value)] // Bevy systems require Res<T> by value, not &Res<T>
+pub fn sync_enemies(
+    mut commands: Commands,
+    level: Res<Level>,
+    existing: Query<Entity, With<EnemySprite>>,
+) {
+    if !level.is_changed() {
+        return;
+    }
+    for entity in &existing {
+        commands.entity(entity).despawn();
+    }
+    let state = &level.state;
+    for enemy in &state.enemies {
+        spawn_enemy_sprite(
+            &mut commands,
+            enemy,
+            &state.path,
+            (state.grid_width, state.grid_height),
+        );
     }
 }

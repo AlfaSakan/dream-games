@@ -142,13 +142,167 @@ pub enum TowerActionError {
     NotEnoughEmas,
 }
 
-/// An enemy walking the fixed path. Only position and HP exist at this
-/// stage; archetype and movement/combat resolution are added by the enemy
-/// wave ticket (#36).
+/// The three regular Enemy Archetypes fought in Babak I (`CONTEXT.md`):
+/// two disguised Pasukan Bayangan combat manifestations plus one ordinary
+/// human soldier. Ranged-attack behavior for Pemanah Bayangan (hinted at in
+/// issue #36's description) is deliberately out of scope here — it differs
+/// from the other two archetypes only in stats, not behavior, until a later
+/// ticket adds enemy-initiated attacks on towers/Wira.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EnemyKind {
+    /// Melee "robber" manifestation of Pasukan Bayangan. Issue #36's own
+    /// reference point for "moderate HP" among the three archetypes.
+    PerampokBayangan,
+    /// Ranged-flavored "archer" manifestation of Pasukan Bayangan. Traded
+    /// HP for speed here (a skirmisher read) since its ranged attack isn't
+    /// implemented yet.
+    PemanahBayangan,
+    /// Ordinary neighboring-kingdom human soldier (`CONTEXT.md`'s Prajurit
+    /// Rival).
+    PrajuritRival,
+}
+
+impl EnemyKind {
+    /// Max HP. Placeholder economy value (see [`TowerKind::place_cost`]):
+    /// Perampok Bayangan is the issue's stated "moderate HP" melee
+    /// baseline; Pemanah Bayangan trades HP for speed as a skirmisher;
+    /// Prajurit Rival sits between the two as a disciplined-but-unarmored
+    /// regular.
+    #[must_use]
+    pub fn max_hp(self) -> i32 {
+        match self {
+            Self::PerampokBayangan => 30,
+            Self::PemanahBayangan => 15,
+            Self::PrajuritRival => 20,
+        }
+    }
+
+    /// Movement speed in grid cells per second. Placeholder economy value
+    /// (see [`TowerKind::place_cost`]): Pemanah Bayangan is fastest to read
+    /// as a light skirmisher despite not attacking at range yet; Prajurit
+    /// Rival is a brisk regular; Perampok Bayangan is the slow,
+    /// heavy-hitting-on-arrival baseline.
+    #[must_use]
+    pub fn speed(self) -> f32 {
+        match self {
+            Self::PerampokBayangan => 1.0,
+            Self::PemanahBayangan => 1.5,
+            Self::PrajuritRival => 1.2,
+        }
+    }
+
+    /// Nyawa Rakyat lost when this enemy reaches the gate. Placeholder
+    /// economy value: scales with [`EnemyKind::max_hp`] — the bulkier the
+    /// enemy, the costlier a leak.
+    #[must_use]
+    pub fn gate_damage(self) -> u32 {
+        match self {
+            Self::PerampokBayangan => 3,
+            Self::PemanahBayangan => 1,
+            Self::PrajuritRival => 2,
+        }
+    }
+
+    /// Emas awarded when this enemy is killed by tower damage. Placeholder
+    /// economy value: tougher kills pay more.
+    #[must_use]
+    pub fn emas_reward(self) -> u32 {
+        match self {
+            Self::PerampokBayangan => 8,
+            Self::PemanahBayangan => 4,
+            Self::PrajuritRival => 5,
+        }
+    }
+}
+
+/// An enemy walking the fixed path (ADR-0004: level-authored, never
+/// rerouted). `position`/`path_index` stay on [`GridPosition`]'s integer
+/// grid-coordinate convention — combat/range/gate checks only ever look at
+/// the last fully-reached cell. `progress` is a purely cosmetic sub-cell
+/// interpolation fraction toward the next cell, read only by the Bevy
+/// render layer; no combat or gate logic consults it.
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct EnemyUnit {
-    pub position: GridPosition,
+    pub kind: EnemyKind,
     pub hp: i32,
+    /// The path cell this enemy last fully reached.
+    pub position: GridPosition,
+    /// Index into `GameState::path` of `position`.
+    pub path_index: usize,
+    /// `0.0..1.0` fraction of the way from `path[path_index]` toward
+    /// `path[path_index + 1]`. Cosmetic only.
+    pub progress: f32,
+}
+
+impl EnemyUnit {
+    fn spawn(kind: EnemyKind, path: &[GridPosition]) -> Self {
+        Self {
+            kind,
+            hp: kind.max_hp(),
+            position: path[0],
+            path_index: 0,
+            progress: 0.0,
+        }
+    }
+}
+
+/// One archetype-batch within a [`Wave`]: how many of `kind` spawn and the
+/// gap (seconds) between each spawn within this batch.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct WaveEntry {
+    pub kind: EnemyKind,
+    pub count: u32,
+    pub spawn_interval: f32,
+}
+
+/// One level-authored wave: an ordered sequence of [`WaveEntry`] batches,
+/// plus the countdown (seconds) shown before it auto-starts.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Wave {
+    pub entries: Vec<WaveEntry>,
+    pub countdown: f32,
+}
+
+/// Where a level's wave sequence currently stands. `GameState::wave_index`
+/// names which [`Wave`] this refers to; `GameState::wave_timer` holds the
+/// seconds remaining in whichever phase-specific timer is active
+/// (countdown-to-start while `Countdown`, countdown-to-next-spawn while
+/// `Spawning`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum WavePhase {
+    /// Counting down to `waves[wave_index]` auto-starting.
+    Countdown,
+    /// `waves[wave_index]` is spawning: `entry` indexes which `WaveEntry`
+    /// is currently being spawned, `spawned` counts how many of it have
+    /// appeared so far.
+    Spawning { entry: usize, spawned: u32 },
+    /// `wave_index == waves.len()`: no more waves to start. Enemies already
+    /// on the path may still be alive.
+    Finished,
+}
+
+/// Length of one game-simulation tick in seconds. The Bevy layer must drive
+/// [`GameState::advance_tick`] via `FixedUpdate`/`Time<Fixed>` at this rate
+/// — tower damage numbers ([`TowerKind::base_damage`]) are calibrated as
+/// "damage per tick," so calling `advance_tick` at any other cadence
+/// changes effective DPS. Placeholder economy value (see
+/// [`TowerKind::place_cost`]).
+pub const TICK_DURATION_SECS: f32 = 0.5;
+
+/// Flat Emas bonus for triggering the next wave early via
+/// [`GameState::start_next_wave`]. Placeholder economy value: roughly half
+/// a tier-1 `MenaraTombak` placement — enough to feel rewarding without
+/// trivializing the wait.
+pub const EARLY_WAVE_BONUS_EMAS: u32 = 10;
+
+/// Why a `start_next_wave` call was rejected. Mirrors [`TowerActionError`]:
+/// every rejection leaves `GameState` untouched.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WaveActionError {
+    /// A wave is already `Spawning`; there is no countdown to skip.
+    WaveAlreadyInProgress,
+    /// `wave_phase` is `Finished` — no more waves exist.
+    NoMoreWaves,
 }
 
 /// Wira's state as the map's hero unit (ADR-0004) — a movable position and
@@ -172,8 +326,15 @@ pub struct GameState {
     pub towers: Vec<PlacedTower>,
     pub enemies: Vec<EnemyUnit>,
     pub wira: WiraState,
+    /// Level-authored wave sequence (ADR-0004-style: level data, not
+    /// hardcoded logic). Empty means no waves at all.
+    pub waves: Vec<Wave>,
+    /// Which `waves` entry `wave_phase` refers to. Equal to `waves.len()`
+    /// once `wave_phase` is `Finished`.
     pub wave_index: u32,
+    /// Seconds remaining in the current `wave_phase`'s timer.
     pub wave_timer: f32,
+    pub wave_phase: WavePhase,
     pub emas: u32,
     pub nyawa_rakyat: u32,
 }
@@ -281,12 +442,191 @@ impl GameState {
         self.emas += refund;
         Ok(refund)
     }
+
+    /// Ends the current countdown early and starts `waves[wave_index]`
+    /// immediately, awarding [`EARLY_WAVE_BONUS_EMAS`] for skipping the
+    /// wait. Returns the bonus awarded.
+    ///
+    /// # Errors
+    ///
+    /// Rejects (leaving `self` untouched) when no wave is currently
+    /// counting down: a wave is already `Spawning`, or all waves are
+    /// `Finished`.
+    pub fn start_next_wave(&mut self) -> Result<u32, WaveActionError> {
+        match self.wave_phase {
+            WavePhase::Countdown => {
+                self.wave_phase = WavePhase::Spawning {
+                    entry: 0,
+                    spawned: 0,
+                };
+                // The first enemy spawns on the very next tick.
+                self.wave_timer = 0.0;
+                self.emas += EARLY_WAVE_BONUS_EMAS;
+                Ok(EARLY_WAVE_BONUS_EMAS)
+            }
+            WavePhase::Spawning { .. } => Err(WaveActionError::WaveAlreadyInProgress),
+            WavePhase::Finished => Err(WaveActionError::NoMoreWaves),
+        }
+    }
+
+    /// Advances the simulation by `dt` seconds: spawns any enemies now due
+    /// from the active wave (and advances the wave countdown/auto-starts
+    /// the next wave when it elapses), moves enemies along the fixed path,
+    /// resolves tower damage against enemies in range, removes dead
+    /// enemies (awarding Emas), and removes gate-reaching enemies
+    /// (reducing Nyawa Rakyat).
+    pub fn advance_tick(&mut self, dt: f32) {
+        self.advance_wave_timer(dt);
+        self.move_enemies(dt);
+        self.resolve_tower_damage();
+        self.resolve_deaths();
+    }
+
+    /// Ticks the countdown/spawn timer down by `dt` and, each time it
+    /// crosses zero, drives the wave state machine forward: starts the next
+    /// wave once its countdown elapses, and spawns enemies (via
+    /// [`GameState::try_spawn_due_enemy`]) once it's `Spawning` — so this
+    /// mutates `enemies`, not just the timer fields.
+    fn advance_wave_timer(&mut self, dt: f32) {
+        if self.waves.is_empty() {
+            self.wave_phase = WavePhase::Finished;
+            return;
+        }
+        if matches!(self.wave_phase, WavePhase::Finished) {
+            return;
+        }
+
+        self.wave_timer -= dt;
+        while self.wave_timer <= 0.0 {
+            if matches!(self.wave_phase, WavePhase::Finished) {
+                self.wave_timer = 0.0;
+                break;
+            }
+            if matches!(self.wave_phase, WavePhase::Countdown) {
+                self.wave_phase = WavePhase::Spawning {
+                    entry: 0,
+                    spawned: 0,
+                };
+            }
+            self.try_spawn_due_enemy();
+        }
+    }
+
+    /// Spawns one enemy for the current wave's active `WaveEntry`, then
+    /// advances `spawned`/`entry`/`wave_index`, transitioning to the next
+    /// entry, the next wave's `Countdown`, or `Finished` as each is
+    /// exhausted, resetting `wave_timer` to the relevant next-phase
+    /// duration.
+    fn try_spawn_due_enemy(&mut self) {
+        let wave_index = self.wave_index as usize;
+        let Some(wave) = self.waves.get(wave_index) else {
+            self.wave_phase = WavePhase::Finished;
+            self.wave_timer = 0.0;
+            return;
+        };
+        let WavePhase::Spawning { entry, spawned } = self.wave_phase else {
+            return;
+        };
+        let Some(wave_entry) = wave.entries.get(entry) else {
+            self.advance_to_next_wave();
+            return;
+        };
+
+        self.enemies
+            .push(EnemyUnit::spawn(wave_entry.kind, &self.path));
+        let spawned = spawned + 1;
+        if spawned >= wave_entry.count {
+            let next_entry = entry + 1;
+            if next_entry >= wave.entries.len() {
+                self.advance_to_next_wave();
+            } else {
+                self.wave_phase = WavePhase::Spawning {
+                    entry: next_entry,
+                    spawned: 0,
+                };
+                self.wave_timer = wave.entries[next_entry].spawn_interval;
+            }
+        } else {
+            self.wave_phase = WavePhase::Spawning { entry, spawned };
+            self.wave_timer = wave_entry.spawn_interval;
+        }
+    }
+
+    /// Moves `wave_index` past the just-completed wave, entering the next
+    /// wave's `Countdown` or `Finished` if there isn't one.
+    fn advance_to_next_wave(&mut self) {
+        self.wave_index += 1;
+        if let Some(next_wave) = self.waves.get(self.wave_index as usize) {
+            self.wave_phase = WavePhase::Countdown;
+            self.wave_timer = next_wave.countdown;
+        } else {
+            self.wave_phase = WavePhase::Finished;
+            self.wave_timer = 0.0;
+        }
+    }
+
+    /// Advances every enemy's path position by `dt`, removing (and
+    /// deducting [`EnemyKind::gate_damage`] from `nyawa_rakyat` for) any
+    /// that walk past the last path cell this call.
+    fn move_enemies(&mut self, dt: f32) {
+        let path = &self.path;
+        let mut nyawa_lost = 0u32;
+        self.enemies.retain_mut(|enemy| {
+            enemy.progress += enemy.kind.speed() * dt;
+            while enemy.progress >= 1.0 {
+                if enemy.path_index + 1 < path.len() {
+                    enemy.path_index += 1;
+                    enemy.position = path[enemy.path_index];
+                    enemy.progress -= 1.0;
+                } else {
+                    nyawa_lost += enemy.kind.gate_damage();
+                    return false;
+                }
+            }
+            true
+        });
+        self.nyawa_rakyat = self.nyawa_rakyat.saturating_sub(nyawa_lost);
+    }
+
+    /// Applies every tower's damage to every enemy within its
+    /// [`tower_stats`] range (Chebyshev distance), once per tower per
+    /// enemy — an implicit AoE-per-tick, not a single-target lock.
+    fn resolve_tower_damage(&mut self) {
+        for enemy in &mut self.enemies {
+            for tower in &self.towers {
+                let stats = tower_stats(tower.kind, tower.tier);
+                let dx = (tower.position.x - enemy.position.x).abs();
+                let dy = (tower.position.y - enemy.position.y).abs();
+                if dx.max(dy) <= i32::try_from(stats.range).unwrap_or(i32::MAX) {
+                    enemy.hp -= i32::try_from(stats.damage).unwrap_or(i32::MAX);
+                }
+            }
+        }
+    }
+
+    /// Removes every enemy with `hp <= 0`, awarding
+    /// [`EnemyKind::emas_reward`] for each.
+    fn resolve_deaths(&mut self) {
+        let mut emas_gained = 0u32;
+        self.enemies.retain(|enemy| {
+            if enemy.hp <= 0 {
+                emas_gained += enemy.kind.emas_reward();
+                false
+            } else {
+                true
+            }
+        });
+        self.emas += emas_gained;
+    }
 }
 
-/// Babak I level 1's grid and fixed path: a single-bend path entering the
-/// left edge, crossing the grid, then bending down to the bottom edge. Level
-/// geometry is placeholder data for this scaffolding ticket (#32) — real
-/// Babak I level authoring is out of scope here.
+/// Babak I level 1's grid, fixed path, and wave sequence: a single-bend
+/// path entering the left edge, crossing the grid, then bending down to the
+/// bottom edge, followed by 3 waves covering all three `EnemyKind`
+/// archetypes. Level geometry is placeholder data for this scaffolding
+/// ticket (#32) — real Babak I level authoring is out of scope here — and
+/// the wave composition/timing below is likewise placeholder/tunable data
+/// for this ticket (#36), not final balance.
 pub fn babak_1_level_1() -> GameState {
     let mut path = Vec::new();
     for x in 0..=7 {
@@ -295,6 +635,48 @@ pub fn babak_1_level_1() -> GameState {
     for y in 5..=7 {
         path.push(GridPosition { x: 7, y });
     }
+
+    let waves = vec![
+        Wave {
+            countdown: 5.0,
+            entries: vec![WaveEntry {
+                kind: EnemyKind::PrajuritRival,
+                count: 4,
+                spawn_interval: 1.0,
+            }],
+        },
+        Wave {
+            countdown: 8.0,
+            entries: vec![
+                WaveEntry {
+                    kind: EnemyKind::PerampokBayangan,
+                    count: 3,
+                    spawn_interval: 1.5,
+                },
+                WaveEntry {
+                    kind: EnemyKind::PrajuritRival,
+                    count: 2,
+                    spawn_interval: 1.0,
+                },
+            ],
+        },
+        Wave {
+            countdown: 10.0,
+            entries: vec![
+                WaveEntry {
+                    kind: EnemyKind::PemanahBayangan,
+                    count: 4,
+                    spawn_interval: 0.8,
+                },
+                WaveEntry {
+                    kind: EnemyKind::PerampokBayangan,
+                    count: 2,
+                    spawn_interval: 1.5,
+                },
+            ],
+        },
+    ];
+    let wave_timer = waves[0].countdown;
 
     GameState {
         grid_width: 12,
@@ -306,8 +688,10 @@ pub fn babak_1_level_1() -> GameState {
             position: GridPosition { x: 0, y: 4 },
             skill_cooldown: 0,
         },
+        waves,
         wave_index: 0,
-        wave_timer: 0.0,
+        wave_timer,
+        wave_phase: WavePhase::Countdown,
         emas: 100,
         nyawa_rakyat: 20,
     }
@@ -335,11 +719,38 @@ mod tests {
                 position: GridPosition { x: 0, y: 1 },
                 skill_cooldown: 0,
             },
+            waves: Vec::new(),
             wave_index: 0,
             wave_timer: 0.0,
+            wave_phase: WavePhase::Finished,
             emas: 10,
             nyawa_rakyat: 5,
         }
+    }
+
+    /// `minimal_state()` plus a single two-entry wave, for wave/spawn/tick
+    /// tests. Countdown is short (2.0s) so tests don't need many ticks to
+    /// reach `Spawning`.
+    fn state_with_one_wave() -> GameState {
+        let mut state = minimal_state();
+        state.waves = vec![Wave {
+            countdown: 2.0,
+            entries: vec![
+                WaveEntry {
+                    kind: EnemyKind::PrajuritRival,
+                    count: 2,
+                    spawn_interval: 1.0,
+                },
+                WaveEntry {
+                    kind: EnemyKind::PerampokBayangan,
+                    count: 1,
+                    spawn_interval: 1.0,
+                },
+            ],
+        }];
+        state.wave_timer = 2.0;
+        state.wave_phase = WavePhase::Countdown;
+        state
     }
 
     #[test]
@@ -640,5 +1051,334 @@ mod tests {
         let state = babak_1_level_1();
         assert_eq!(state.wira.position, state.path[0]);
         assert_eq!(state.wira.skill_cooldown, 0);
+    }
+
+    #[test]
+    fn babak_1_level_1_has_three_placeholder_waves_covering_all_three_archetypes() {
+        let state = babak_1_level_1();
+        assert_eq!(state.waves.len(), 3);
+
+        let kinds: Vec<EnemyKind> = state
+            .waves
+            .iter()
+            .flat_map(|wave| wave.entries.iter().map(|entry| entry.kind))
+            .collect();
+        assert!(kinds.contains(&EnemyKind::PerampokBayangan));
+        assert!(kinds.contains(&EnemyKind::PemanahBayangan));
+        assert!(kinds.contains(&EnemyKind::PrajuritRival));
+    }
+
+    #[test]
+    fn enemy_takes_tower_damage_from_towers_in_range_each_tick() {
+        let mut state = minimal_state();
+        state.emas = 100;
+        state
+            .place_tower(GridPosition { x: 1, y: 0 }, TowerKind::MenaraTombak)
+            .expect("placement on an open cell should succeed");
+        state.enemies.push(EnemyUnit {
+            kind: EnemyKind::PrajuritRival,
+            hp: 20,
+            position: GridPosition { x: 1, y: 1 },
+            path_index: 1,
+            progress: 0.0,
+        });
+
+        state.advance_tick(0.0);
+
+        // MenaraTombak tier 1 deals 5 damage; the enemy sits adjacent (in range 1).
+        assert_eq!(state.enemies[0].hp, 15);
+    }
+
+    #[test]
+    fn enemy_out_of_tower_range_is_not_damaged() {
+        let mut state = minimal_state();
+        state.emas = 100;
+        state
+            .place_tower(GridPosition { x: 0, y: 0 }, TowerKind::MenaraTombak)
+            .expect("placement on an open cell should succeed");
+        state.enemies.push(EnemyUnit {
+            kind: EnemyKind::PrajuritRival,
+            hp: 20,
+            position: GridPosition { x: 2, y: 1 },
+            path_index: 2,
+            progress: 0.0,
+        });
+
+        state.advance_tick(0.0);
+
+        assert_eq!(state.enemies[0].hp, 20);
+    }
+
+    #[test]
+    fn tower_damage_applies_to_every_enemy_in_range_within_one_tick() {
+        let mut state = minimal_state();
+        state.emas = 100;
+        state
+            .place_tower(GridPosition { x: 0, y: 0 }, TowerKind::MenaraPemanah)
+            .expect("placement on an open cell should succeed");
+        state.enemies.push(EnemyUnit {
+            kind: EnemyKind::PrajuritRival,
+            hp: 10,
+            position: GridPosition { x: 0, y: 1 },
+            path_index: 0,
+            progress: 0.0,
+        });
+        state.enemies.push(EnemyUnit {
+            kind: EnemyKind::PrajuritRival,
+            hp: 10,
+            position: GridPosition { x: 2, y: 1 },
+            path_index: 2,
+            progress: 0.0,
+        });
+
+        state.advance_tick(0.0);
+
+        // MenaraTombak-... no, MenaraPemanah tier 1 deals 3 damage at range 3;
+        // both enemies (Chebyshev distance 1 and 2) are within range.
+        assert_eq!(state.enemies[0].hp, 7);
+        assert_eq!(state.enemies[1].hp, 7);
+    }
+
+    #[test]
+    fn enemy_dies_and_awards_emas_when_hp_reaches_zero() {
+        let mut state = minimal_state();
+        state.emas = 100;
+        state
+            .place_tower(GridPosition { x: 1, y: 0 }, TowerKind::MenaraTombak)
+            .expect("placement on an open cell should succeed");
+        state.enemies.push(EnemyUnit {
+            kind: EnemyKind::PrajuritRival,
+            hp: 5,
+            position: GridPosition { x: 1, y: 1 },
+            path_index: 1,
+            progress: 0.0,
+        });
+        let emas_before = state.emas;
+
+        state.advance_tick(0.0);
+
+        assert!(state.enemies.is_empty());
+        assert_eq!(
+            state.emas,
+            emas_before + EnemyKind::PrajuritRival.emas_reward()
+        );
+    }
+
+    #[test]
+    fn enemy_reaching_the_gate_reduces_nyawa_rakyat_and_is_removed() {
+        let mut state = minimal_state();
+        let last_index = state.path.len() - 1;
+        state.enemies.push(EnemyUnit {
+            kind: EnemyKind::PrajuritRival,
+            hp: 20,
+            position: state.path[last_index],
+            path_index: last_index,
+            progress: 0.0,
+        });
+        let nyawa_before = state.nyawa_rakyat;
+
+        state.advance_tick(1.0);
+
+        assert!(state.enemies.is_empty());
+        assert_eq!(
+            state.nyawa_rakyat,
+            nyawa_before - EnemyKind::PrajuritRival.gate_damage()
+        );
+    }
+
+    #[test]
+    #[allow(clippy::float_cmp)] // deterministic single-step arithmetic, not accumulated error
+    fn enemy_moves_along_the_path_according_to_its_speed() {
+        let mut state = minimal_state();
+        state.enemies.push(EnemyUnit {
+            kind: EnemyKind::PrajuritRival,
+            hp: 20,
+            position: state.path[0],
+            path_index: 0,
+            progress: 0.0,
+        });
+
+        state.advance_tick(0.5);
+
+        let expected_progress = EnemyKind::PrajuritRival.speed() * 0.5;
+        assert_eq!(state.enemies[0].path_index, 0);
+        assert_eq!(state.enemies[0].position, state.path[0]);
+        assert_eq!(state.enemies[0].progress, expected_progress);
+    }
+
+    #[test]
+    fn enemy_moving_multiple_cells_in_one_tick_advances_path_index_correctly() {
+        let mut state = minimal_state();
+        state.enemies.push(EnemyUnit {
+            kind: EnemyKind::PrajuritRival,
+            hp: 20,
+            position: state.path[0],
+            path_index: 0,
+            progress: 0.0,
+        });
+
+        // speed 1.2 * dt 2.0 == 2.4: crosses two full cells (path has 3
+        // cells, so this lands exactly on the last one without reaching
+        // the gate).
+        state.advance_tick(2.0);
+
+        assert_eq!(state.enemies.len(), 1);
+        assert_eq!(state.enemies[0].path_index, 2);
+        assert_eq!(state.enemies[0].position, state.path[2]);
+    }
+
+    #[test]
+    #[allow(clippy::float_cmp)] // deterministic single-step arithmetic, not accumulated error
+    fn wave_countdown_ticks_down_each_tick() {
+        let mut state = state_with_one_wave();
+
+        state.advance_tick(TICK_DURATION_SECS);
+
+        assert_eq!(state.wave_timer, 1.5);
+        assert_eq!(state.wave_phase, WavePhase::Countdown);
+    }
+
+    #[test]
+    fn wave_auto_starts_and_spawns_its_first_enemy_once_the_countdown_elapses() {
+        let mut state = state_with_one_wave();
+
+        // countdown is 2.0s; 4 ticks of 0.5s exactly exhausts it.
+        for _ in 0..4 {
+            state.advance_tick(TICK_DURATION_SECS);
+        }
+
+        assert_eq!(state.enemies.len(), 1);
+        assert_eq!(state.enemies[0].kind, EnemyKind::PrajuritRival);
+        assert_eq!(
+            state.wave_phase,
+            WavePhase::Spawning {
+                entry: 0,
+                spawned: 1
+            }
+        );
+    }
+
+    #[test]
+    fn wave_spawns_are_staggered_by_spawn_interval() {
+        let mut state = state_with_one_wave();
+
+        // 4 ticks to clear the countdown and spawn the first enemy, then 2
+        // more (spawn_interval == 1.0s) to spawn the second of the same
+        // entry (count == 2).
+        for _ in 0..6 {
+            state.advance_tick(TICK_DURATION_SECS);
+        }
+
+        assert_eq!(state.enemies.len(), 2);
+        assert!(
+            state
+                .enemies
+                .iter()
+                .all(|enemy| enemy.kind == EnemyKind::PrajuritRival)
+        );
+        assert_eq!(
+            state.wave_phase,
+            WavePhase::Spawning {
+                entry: 1,
+                spawned: 0
+            }
+        );
+    }
+
+    #[test]
+    #[allow(clippy::float_cmp)] // deterministic single-step arithmetic, not accumulated error
+    fn wave_advances_to_the_next_wave_once_all_entries_have_spawned() {
+        let mut state = minimal_state();
+        state.waves = vec![
+            Wave {
+                countdown: 0.5,
+                entries: vec![WaveEntry {
+                    kind: EnemyKind::PrajuritRival,
+                    count: 1,
+                    spawn_interval: 0.5,
+                }],
+            },
+            Wave {
+                countdown: 3.0,
+                entries: vec![WaveEntry {
+                    kind: EnemyKind::PerampokBayangan,
+                    count: 1,
+                    spawn_interval: 0.5,
+                }],
+            },
+        ];
+        state.wave_timer = 0.5;
+        state.wave_phase = WavePhase::Countdown;
+
+        state.advance_tick(0.5);
+
+        assert_eq!(state.enemies.len(), 1);
+        assert_eq!(state.wave_index, 1);
+        assert_eq!(state.wave_phase, WavePhase::Countdown);
+        assert_eq!(state.wave_timer, 3.0);
+    }
+
+    #[test]
+    fn wave_phase_is_finished_once_the_last_wave_completes() {
+        let mut state = minimal_state();
+        state.waves = vec![Wave {
+            countdown: 0.5,
+            entries: vec![WaveEntry {
+                kind: EnemyKind::PrajuritRival,
+                count: 1,
+                spawn_interval: 0.5,
+            }],
+        }];
+        state.wave_timer = 0.5;
+        state.wave_phase = WavePhase::Countdown;
+
+        state.advance_tick(0.5);
+
+        assert_eq!(state.enemies.len(), 1);
+        assert_eq!(state.wave_index, 1);
+        assert_eq!(state.wave_phase, WavePhase::Finished);
+    }
+
+    #[test]
+    #[allow(clippy::float_cmp)] // deterministic single-step arithmetic, not accumulated error
+    fn start_next_wave_ends_the_countdown_early_and_awards_the_bonus() {
+        let mut state = state_with_one_wave();
+        let emas_before = state.emas;
+
+        assert_eq!(state.start_next_wave(), Ok(EARLY_WAVE_BONUS_EMAS));
+
+        assert_eq!(state.emas, emas_before + EARLY_WAVE_BONUS_EMAS);
+        assert_eq!(state.wave_timer, 0.0);
+        assert_eq!(
+            state.wave_phase,
+            WavePhase::Spawning {
+                entry: 0,
+                spawned: 0
+            }
+        );
+    }
+
+    #[test]
+    fn start_next_wave_is_rejected_while_a_wave_is_already_spawning_leaving_state_unchanged() {
+        let mut state = state_with_one_wave();
+        state
+            .start_next_wave()
+            .expect("first call during Countdown should succeed");
+
+        let before = state.clone();
+        assert_eq!(
+            state.start_next_wave(),
+            Err(WaveActionError::WaveAlreadyInProgress)
+        );
+        assert_eq!(state, before);
+    }
+
+    #[test]
+    fn start_next_wave_is_rejected_once_all_waves_are_finished_leaving_state_unchanged() {
+        let mut state = minimal_state();
+        let before = state.clone();
+
+        assert_eq!(state.start_next_wave(), Err(WaveActionError::NoMoreWaves));
+        assert_eq!(state, before);
     }
 }

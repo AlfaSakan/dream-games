@@ -9,6 +9,35 @@ use crate::components::{Level, SelectedTowerKind};
 use crate::game::TowerKind;
 use crate::render::world_to_cell;
 
+/// Advances the simulation by one fixed tick. Runs in `FixedUpdate`, not
+/// `Update` — tower damage numbers are calibrated as "damage per tick" at
+/// `game::TICK_DURATION_SECS`, so this must not run once per render frame.
+/// Uses a plain `ResMut` (no `bypass_change_detection`): unlike tower
+/// actions, a tick is never a no-op — at minimum the countdown moves — so
+/// unconditional change-marking is correct.
+#[allow(clippy::needless_pass_by_value)] // Bevy systems require Res<T> by value, not &Res<T>
+pub fn advance_game_tick(time: Res<Time>, mut level: ResMut<Level>) {
+    level.state.advance_tick(time.delta_secs());
+}
+
+/// Space bar triggers the next wave early, mirroring `handle_grid_click`'s
+/// `bypass_change_detection` pattern: `start_next_wave` can `Err` without
+/// mutating state, so we only mark `Level` changed on an actual mutation.
+#[allow(clippy::needless_pass_by_value)] // Bevy systems require Res<T> by value, not &Res<T>
+pub fn trigger_wave_early(keys: Res<ButtonInput<KeyCode>>, mut level: ResMut<Level>) {
+    if !keys.just_pressed(KeyCode::Space) {
+        return;
+    }
+    let mutated = level
+        .bypass_change_detection()
+        .state
+        .start_next_wave()
+        .is_ok();
+    if mutated {
+        level.set_changed();
+    }
+}
+
 /// Number keys pick which Tower Archetype the next click places. A minimal
 /// stand-in for the real tower panel UI, which is a later ticket.
 #[allow(clippy::needless_pass_by_value)] // Bevy systems require Res<T> by value, not &Res<T>
