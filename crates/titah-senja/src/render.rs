@@ -1,7 +1,10 @@
 use bevy::prelude::*;
 
-use crate::components::{Level, ResourceHud, SelectedTowerKind, TowerSprite};
-use crate::game::{GridPosition, MAX_TOWER_TIER, PlacedTower, TowerKind, TowerStats, tower_stats};
+use crate::components::{EnemySprite, Level, ResourceHud, SelectedTowerKind, TowerSprite};
+use crate::game::{
+    EARLY_WAVE_BONUS_EMAS, EnemyKind, EnemyUnit, GameState, GridPosition, MAX_TOWER_TIER,
+    PlacedTower, TowerKind, TowerStats, WavePhase, tower_stats,
+};
 
 pub const TILE_SIZE: f32 = 48.0;
 
@@ -9,7 +12,13 @@ const BUILDABLE_COLOR: Color = Color::srgb(0.25, 0.3, 0.22);
 const PATH_COLOR: Color = Color::srgb(0.55, 0.42, 0.24);
 const TOMBAK_COLOR: Color = Color::srgb(0.85, 0.35, 0.25);
 const PEMANAH_COLOR: Color = Color::srgb(0.35, 0.6, 0.9);
+const PERAMPOK_COLOR: Color = Color::srgb(0.7, 0.15, 0.6);
+const PEMANAH_ENEMY_COLOR: Color = Color::srgb(0.9, 0.75, 0.2);
+const PRAJURIT_RIVAL_COLOR: Color = Color::srgb(0.6, 0.6, 0.65);
 const CELL_GAP: f32 = 2.0;
+/// Enemies draw above the grid cells but below towers, so a tower standing
+/// on the same cell an enemy is passing through still reads as "in front."
+const ENEMY_Z: f32 = 0.5;
 /// Towers draw above the grid cells but below the HUD text.
 const TOWER_Z: f32 = 1.0;
 
@@ -56,6 +65,14 @@ fn tower_color(kind: TowerKind) -> Color {
     }
 }
 
+fn enemy_color(kind: EnemyKind) -> Color {
+    match kind {
+        EnemyKind::PerampokBayangan => PERAMPOK_COLOR,
+        EnemyKind::PemanahBayangan => PEMANAH_ENEMY_COLOR,
+        EnemyKind::PrajuritRival => PRAJURIT_RIVAL_COLOR,
+    }
+}
+
 /// Placeholder tower art: a colored quad per archetype that grows with the
 /// tower's tier, in the same solid-`Sprite` idiom as the grid cells.
 pub(crate) fn spawn_tower_sprite(
@@ -78,10 +95,39 @@ pub(crate) fn spawn_tower_sprite(
     ));
 }
 
+/// Placeholder enemy art: a small colored quad per archetype, positioned by
+/// lerping between the path cell it last reached and the next one, by
+/// `progress` — the same solid-`Sprite` idiom as [`spawn_tower_sprite`].
+pub(crate) fn spawn_enemy_sprite(
+    commands: &mut Commands,
+    enemy: &EnemyUnit,
+    path: &[GridPosition],
+    state_size: (i32, i32),
+) {
+    let (grid_width, grid_height) = state_size;
+    let from = cell_to_world(enemy.position, grid_width, grid_height);
+    let next_cell = path
+        .get(enemy.path_index + 1)
+        .copied()
+        .unwrap_or(enemy.position);
+    let to = cell_to_world(next_cell, grid_width, grid_height);
+    let mut translation = from.lerp(to, enemy.progress.clamp(0.0, 1.0));
+    translation.z = ENEMY_Z;
+    commands.spawn((
+        Sprite {
+            color: enemy_color(enemy.kind),
+            custom_size: Some(Vec2::splat((TILE_SIZE - CELL_GAP) * 0.5)),
+            ..default()
+        },
+        Transform::from_translation(translation),
+        EnemySprite,
+    ));
+}
+
 /// Renders every grid cell as a placeholder colored `Sprite` quad — path
 /// cells one color, buildable ground another — per the ticket's
 /// no-ASCII-glyphs decision. Towers are drawn on top by `sync_towers`;
-/// enemy sprites arrive with the enemy wave ticket (#36).
+/// enemies are drawn on top by `sync_enemies`.
 #[allow(clippy::needless_pass_by_value)] // Bevy systems require Res<T> by value, not &Res<T>
 pub fn spawn_level(mut commands: Commands, level: Res<Level>) {
     let state = &level.state;
@@ -116,7 +162,7 @@ pub fn spawn_level(mut commands: Commands, level: Res<Level>) {
 pub fn spawn_hud(mut commands: Commands, level: Res<Level>, selected: Res<SelectedTowerKind>) {
     let state = &level.state;
     commands.spawn((
-        Text2d::new(hud_text(state.emas, state.nyawa_rakyat, selected.kind)),
+        Text2d::new(hud_text(state, selected.kind)),
         TextFont {
             font_size: TILE_SIZE * 0.5,
             ..default()
@@ -131,16 +177,40 @@ pub fn spawn_hud(mut commands: Commands, level: Res<Level>, selected: Res<Select
     ));
 }
 
-pub(crate) fn hud_text(emas: u32, nyawa_rakyat: u32, selected: TowerKind) -> String {
+pub(crate) fn hud_text(state: &GameState, selected: TowerKind) -> String {
     let name = tower_kind_label(selected);
     let cost = selected.place_cost();
     // Tier-1 numbers, so the panel stand-in shows what a fresh tower buys.
     let TowerStats { damage, range } = tower_stats(selected, 1);
+    let wave_line = wave_status_text(state);
+    let emas = state.emas;
+    let nyawa_rakyat = state.nyawa_rakyat;
     format!(
         "Emas: {emas}   Nyawa Rakyat: {nyawa_rakyat}   \
          [1/2] {name} ({cost} Emas, dmg {damage}, range {range})   \
-         click=build/upgrade  shift+click=sell"
+         click=build/upgrade  shift+click=sell\n\
+         {wave_line}   [Space] trigger wave early (+{EARLY_WAVE_BONUS_EMAS} Emas)"
     )
+}
+
+/// Describes `state.wave_phase` for the HUD's wave-status line.
+fn wave_status_text(state: &GameState) -> String {
+    match state.wave_phase {
+        WavePhase::Countdown => format!(
+            "Wave {}/{} in {:.1}s",
+            state.wave_index + 1,
+            state.waves.len(),
+            state.wave_timer.max(0.0)
+        ),
+        WavePhase::Spawning { .. } => {
+            format!(
+                "Wave {}/{} spawning",
+                state.wave_index + 1,
+                state.waves.len()
+            )
+        }
+        WavePhase::Finished => "All waves cleared".to_string(),
+    }
 }
 
 pub(crate) fn tower_kind_label(kind: TowerKind) -> &'static str {

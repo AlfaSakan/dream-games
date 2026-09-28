@@ -32,3 +32,8 @@ impl Default for SelectedTowerKind {
 /// rebuild the whole set whenever `GameState.towers` changes.
 #[derive(Component)]
 pub struct TowerSprite;
+
+/// Marker on a sprite standing in for a live enemy, so `sync_enemies` can
+/// rebuild the whole set whenever `GameState.enemies` changes.
+#[derive(Component)]
+pub struct EnemySprite;

@@ -6,10 +6,10 @@ mod sync;
 
 use bevy::prelude::*;
 use components::{Level, SelectedTowerKind};
-use game::babak_1_level_1;
-use input::{handle_grid_click, select_tower_kind};
+use game::{TICK_DURATION_SECS, babak_1_level_1};
+use input::{advance_game_tick, handle_grid_click, select_tower_kind, trigger_wave_early};
 use render::{spawn_camera, spawn_hud, spawn_level};
-use sync::{sync_hud, sync_towers};
+use sync::{sync_enemies, sync_hud, sync_towers};
 
 fn main() {
     App::new()
@@ -41,12 +41,27 @@ fn main() {
         .insert_resource(bevy_framepace::FramepaceSettings {
             limiter: bevy_framepace::Limiter::from_framerate(60.0),
         })
+        .insert_resource(Time::<Fixed>::from_seconds(f64::from(TICK_DURATION_SECS)))
         .add_systems(Startup, (spawn_camera, spawn_level, spawn_hud).chain())
-        // Input mutates `Level` first; the sync systems then redraw from the
-        // new `GameState` in the same frame.
+        // Simulation ticks run on Bevy's fixed schedule, which always
+        // completes before `Update` in the same frame — so a tick's effects
+        // (including any wave auto-start) are visible to this frame's sync
+        // systems immediately below.
+        .add_systems(FixedUpdate, advance_game_tick)
+        // Input mutates `Level` first (an early-trigger keystroke applies on
+        // the next tick, at most `TICK_DURATION_SECS` later); the sync
+        // systems then redraw from the new `GameState` in the same frame.
         .add_systems(
             Update,
-            (select_tower_kind, handle_grid_click, sync_towers, sync_hud).chain(),
+            (
+                select_tower_kind,
+                handle_grid_click,
+                trigger_wave_early,
+                sync_towers,
+                sync_enemies,
+                sync_hud,
+            )
+                .chain(),
         )
         .run();
 }
