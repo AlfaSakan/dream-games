@@ -1,6 +1,8 @@
 use bevy::prelude::*;
 
-use crate::components::{EnemySprite, Level, ResourceHud, SelectedTowerKind, TowerSprite};
+use crate::components::{
+    EnemySprite, GridTile, Level, PlayingUi, ResourceHud, SelectedTowerKind, TowerSprite,
+};
 use crate::game::{
     EARLY_WAVE_BONUS_EMAS, EnemyKind, EnemyUnit, GameState, GridPosition, MAX_TOWER_TIER,
     PlacedTower, TowerKind, TowerStats, WavePhase, tower_stats,
@@ -92,6 +94,7 @@ pub(crate) fn spawn_tower_sprite(
         },
         Transform::from_translation(translation),
         TowerSprite,
+        PlayingUi,
     ));
 }
 
@@ -121,6 +124,7 @@ pub(crate) fn spawn_enemy_sprite(
         },
         Transform::from_translation(translation),
         EnemySprite,
+        PlayingUi,
     ));
 }
 
@@ -150,6 +154,8 @@ pub fn spawn_level(mut commands: Commands, level: Res<Level>) {
                     state.grid_width,
                     state.grid_height,
                 )),
+                GridTile,
+                PlayingUi,
             ));
         }
     }
@@ -174,6 +180,7 @@ pub fn spawn_hud(mut commands: Commands, level: Res<Level>, selected: Res<Select
             10.0,
         )),
         ResourceHud,
+        PlayingUi,
     ));
 }
 

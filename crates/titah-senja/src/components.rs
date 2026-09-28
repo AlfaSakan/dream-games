@@ -1,6 +1,20 @@
 use bevy::prelude::*;
 
 use crate::game::{GameState, TowerKind};
+use crate::progress::SaveData;
+
+/// Which screen is active. Drives what's spawned/despawned and which
+/// gameplay systems run (`Playing` only) — see `screens.rs` for the
+/// `OnEnter`/`OnExit`/click-handling systems per state, and `main.rs` for
+/// the `run_if(in_state(...))` wiring.
+#[derive(States, Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+pub enum AppState {
+    #[default]
+    LevelSelect,
+    Playing,
+    Victory,
+    Defeat,
+}
 
 /// The Bevy-side wrapper around `GameState` — the single `Resource` the
 /// Bevy layer reads/writes through, mirroring `crypt-crawler`'s `Level`.
@@ -8,6 +22,19 @@ use crate::game::{GameState, TowerKind};
 pub struct Level {
     pub state: GameState,
 }
+
+/// Which of Babak I's levels (index into `levels::babak_1_levels()`) is
+/// currently selected/being played. Set by `screens::handle_level_select_click`,
+/// read by `screens::check_level_outcome` (to know which level to mark
+/// cleared) and by retry (to rebuild the same level).
+#[derive(Resource, Default)]
+pub struct CurrentLevel(pub usize);
+
+/// Level unlock/clear state, loaded from local storage at `Startup` and
+/// saved back (wasm target only — see `progress.rs`) whenever a level is
+/// cleared.
+#[derive(Resource, Default)]
+pub struct Progress(pub SaveData);
 
 /// Marker on the HUD's Emas/Nyawa Rakyat text so `sync_hud` can find it.
 #[derive(Component)]
@@ -37,3 +64,26 @@ pub struct TowerSprite;
 /// rebuild the whole set whenever `GameState.enemies` changes.
 #[derive(Component)]
 pub struct EnemySprite;
+
+/// Marker on a grid-cell sprite, so it can be despawned on `OnExit(Playing)`
+/// (grid cells previously lived for the whole app lifetime; now a level
+/// select screen exists in between plays).
+#[derive(Component)]
+pub struct GridTile;
+
+/// Marker on every entity belonging to the `Playing` screen — grid tiles,
+/// tower/enemy sprites, and the HUD — in addition to their more specific
+/// markers, so `screens::despawn_playing` can clear the whole screen in one
+/// query rather than one per entity kind.
+#[derive(Component)]
+pub struct PlayingUi;
+
+/// Marker on every entity belonging to the level-select screen, for
+/// `screens::despawn_level_select`.
+#[derive(Component)]
+pub struct LevelSelectUi;
+
+/// Marker on every entity belonging to the victory/defeat screen, for
+/// `screens::despawn_end_screen`.
+#[derive(Component)]
+pub struct EndScreenUi;

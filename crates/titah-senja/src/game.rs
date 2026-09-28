@@ -38,8 +38,9 @@ impl TowerKind {
     /// [`TowerKind::range`], [`TowerKind::upgrade_cost`], the tier damage
     /// multipliers in [`tower_stats`], and [`SELL_REFUND_PERCENT`] are
     /// first-pass, tunable values for this ticket (#34) — the same
-    /// placeholder posture as `babak_1_level_1`'s geometry, not final
-    /// balance. Balance passes belong to the Babak I authoring tickets.
+    /// placeholder posture as `levels::babak_1_levels`'s geometry, not
+    /// final balance. Balance passes belong to the Babak I authoring
+    /// tickets.
     #[must_use]
     pub fn place_cost(self) -> u32 {
         match self {
@@ -618,83 +619,32 @@ impl GameState {
         });
         self.emas += emas_gained;
     }
+
+    /// Whether the level has resolved to victory or defeat, or is still
+    /// being played. A pure read: callers (the Bevy layer, or tests) check
+    /// this after each [`GameState::advance_tick`] rather than `GameState`
+    /// pushing an event when it changes.
+    #[must_use]
+    pub fn outcome(&self) -> LevelOutcome {
+        // Checked first: a Nyawa Rakyat wipe on the very tick the last wave
+        // finishes is still a loss, not a last-second win.
+        if self.nyawa_rakyat == 0 {
+            LevelOutcome::Defeat
+        } else if matches!(self.wave_phase, WavePhase::Finished) && self.enemies.is_empty() {
+            LevelOutcome::Victory
+        } else {
+            LevelOutcome::InProgress
+        }
+    }
 }
 
-/// Babak I level 1's grid, fixed path, and wave sequence: a single-bend
-/// path entering the left edge, crossing the grid, then bending down to the
-/// bottom edge, followed by 3 waves covering all three `EnemyKind`
-/// archetypes. Level geometry is placeholder data for this scaffolding
-/// ticket (#32) — real Babak I level authoring is out of scope here — and
-/// the wave composition/timing below is likewise placeholder/tunable data
-/// for this ticket (#36), not final balance.
-pub fn babak_1_level_1() -> GameState {
-    let mut path = Vec::new();
-    for x in 0..=7 {
-        path.push(GridPosition { x, y: 4 });
-    }
-    for y in 5..=7 {
-        path.push(GridPosition { x: 7, y });
-    }
-
-    let waves = vec![
-        Wave {
-            countdown: 5.0,
-            entries: vec![WaveEntry {
-                kind: EnemyKind::PrajuritRival,
-                count: 4,
-                spawn_interval: 1.0,
-            }],
-        },
-        Wave {
-            countdown: 8.0,
-            entries: vec![
-                WaveEntry {
-                    kind: EnemyKind::PerampokBayangan,
-                    count: 3,
-                    spawn_interval: 1.5,
-                },
-                WaveEntry {
-                    kind: EnemyKind::PrajuritRival,
-                    count: 2,
-                    spawn_interval: 1.0,
-                },
-            ],
-        },
-        Wave {
-            countdown: 10.0,
-            entries: vec![
-                WaveEntry {
-                    kind: EnemyKind::PemanahBayangan,
-                    count: 4,
-                    spawn_interval: 0.8,
-                },
-                WaveEntry {
-                    kind: EnemyKind::PerampokBayangan,
-                    count: 2,
-                    spawn_interval: 1.5,
-                },
-            ],
-        },
-    ];
-    let wave_timer = waves[0].countdown;
-
-    GameState {
-        grid_width: 12,
-        grid_height: 8,
-        path,
-        towers: Vec::new(),
-        enemies: Vec::new(),
-        wira: WiraState {
-            position: GridPosition { x: 0, y: 4 },
-            skill_cooldown: 0,
-        },
-        waves,
-        wave_index: 0,
-        wave_timer,
-        wave_phase: WavePhase::Countdown,
-        emas: 100,
-        nyawa_rakyat: 20,
-    }
+/// Whether a level is still being played, won, or lost — see
+/// [`GameState::outcome`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LevelOutcome {
+    InProgress,
+    Victory,
+    Defeat,
 }
 
 #[cfg(test)]
@@ -703,7 +653,7 @@ mod tests {
 
     /// A minimal fixture: a 3x3 grid with a straight 3-cell path, mirroring
     /// `crypt-crawler::combat_tests`'s hand-built minimal-state style rather
-    /// than exercising `babak_1_level_1`'s full layout.
+    /// than exercising a full `levels::babak_1_levels` layout.
     fn minimal_state() -> GameState {
         GameState {
             grid_width: 3,
@@ -1038,37 +988,6 @@ mod tests {
     }
 
     #[test]
-    fn babak_1_level_1_path_runs_from_left_edge_to_bottom_edge() {
-        let state = babak_1_level_1();
-        assert_eq!(state.path.first(), Some(&GridPosition { x: 0, y: 4 }));
-        assert_eq!(state.path.last(), Some(&GridPosition { x: 7, y: 7 }));
-        assert!(state.towers.is_empty());
-        assert!(state.enemies.is_empty());
-    }
-
-    #[test]
-    fn babak_1_level_1_wira_starts_at_the_path_spawn() {
-        let state = babak_1_level_1();
-        assert_eq!(state.wira.position, state.path[0]);
-        assert_eq!(state.wira.skill_cooldown, 0);
-    }
-
-    #[test]
-    fn babak_1_level_1_has_three_placeholder_waves_covering_all_three_archetypes() {
-        let state = babak_1_level_1();
-        assert_eq!(state.waves.len(), 3);
-
-        let kinds: Vec<EnemyKind> = state
-            .waves
-            .iter()
-            .flat_map(|wave| wave.entries.iter().map(|entry| entry.kind))
-            .collect();
-        assert!(kinds.contains(&EnemyKind::PerampokBayangan));
-        assert!(kinds.contains(&EnemyKind::PemanahBayangan));
-        assert!(kinds.contains(&EnemyKind::PrajuritRival));
-    }
-
-    #[test]
     fn enemy_takes_tower_damage_from_towers_in_range_each_tick() {
         let mut state = minimal_state();
         state.emas = 100;
@@ -1380,5 +1299,48 @@ mod tests {
 
         assert_eq!(state.start_next_wave(), Err(WaveActionError::NoMoreWaves));
         assert_eq!(state, before);
+    }
+
+    #[test]
+    fn outcome_is_defeat_once_nyawa_rakyat_reaches_zero_even_mid_wave() {
+        let mut state = state_with_one_wave();
+        state.nyawa_rakyat = 0;
+        assert_eq!(state.outcome(), LevelOutcome::Defeat);
+    }
+
+    #[test]
+    fn outcome_is_victory_once_all_waves_finish_with_no_enemies_left() {
+        let state = minimal_state();
+        assert_eq!(state.wave_phase, WavePhase::Finished);
+        assert!(state.enemies.is_empty());
+        assert_eq!(state.outcome(), LevelOutcome::Victory);
+    }
+
+    #[test]
+    fn outcome_is_in_progress_when_finished_but_enemies_still_on_the_path() {
+        let mut state = minimal_state();
+        state.enemies.push(EnemyUnit {
+            kind: EnemyKind::PrajuritRival,
+            hp: 20,
+            position: state.path[0],
+            path_index: 0,
+            progress: 0.0,
+        });
+        assert_eq!(state.outcome(), LevelOutcome::InProgress);
+    }
+
+    #[test]
+    fn outcome_is_in_progress_mid_wave_with_nyawa_rakyat_remaining() {
+        let state = state_with_one_wave();
+        assert_eq!(state.outcome(), LevelOutcome::InProgress);
+    }
+
+    #[test]
+    fn outcome_prefers_defeat_over_a_simultaneous_victory() {
+        let mut state = minimal_state();
+        state.nyawa_rakyat = 0;
+        assert_eq!(state.wave_phase, WavePhase::Finished);
+        assert!(state.enemies.is_empty());
+        assert_eq!(state.outcome(), LevelOutcome::Defeat);
     }
 }
