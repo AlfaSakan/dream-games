@@ -1,13 +1,15 @@
 mod components;
 mod game;
+mod input;
 mod render;
 mod sync;
 
 use bevy::prelude::*;
-use components::Level;
+use components::{Level, SelectedTowerKind};
 use game::babak_1_level_1;
+use input::{handle_grid_click, select_tower_kind};
 use render::{spawn_camera, spawn_hud, spawn_level};
-use sync::sync_hud;
+use sync::{sync_hud, sync_towers};
 
 fn main() {
     App::new()
@@ -15,6 +17,7 @@ fn main() {
         .insert_resource(Level {
             state: babak_1_level_1(),
         })
+        .init_resource::<SelectedTowerKind>()
         // `desktop_app()` sets `focused_mode: Reactive`, which stalls the
         // Update schedule between input events even while focused and being
         // played — see this repo's CLAUDE.md crypt-crawler postmortem #4.
@@ -39,6 +42,11 @@ fn main() {
             limiter: bevy_framepace::Limiter::from_framerate(60.0),
         })
         .add_systems(Startup, (spawn_camera, spawn_level, spawn_hud).chain())
-        .add_systems(Update, sync_hud)
+        // Input mutates `Level` first; the sync systems then redraw from the
+        // new `GameState` in the same frame.
+        .add_systems(
+            Update,
+            (select_tower_kind, handle_grid_click, sync_towers, sync_hud).chain(),
+        )
         .run();
 }
