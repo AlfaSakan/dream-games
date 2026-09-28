@@ -21,6 +21,7 @@ domain vocabulary and [docs/adr](docs/adr) for architectural decisions.
 | `crates/air-hockey` | Authoritative Game | |
 | `crates/blackjack` | Authoritative Game | |
 | `crates/crypt-crawler` | Standalone Game | Classic turn-based roguelike |
+| `crates/titah-senja` | Standalone Game | Fixed-path, grid-placement tower defense |
 | `crates/_template-standalone-game` | Scaffold | Template for creating new Standalone Games via `just new-game` |
 
 ## Getting started
