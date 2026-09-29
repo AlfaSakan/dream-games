@@ -329,34 +329,34 @@ pub enum WaveActionError {
 }
 
 /// Wira's state as the map's hero unit (ADR-0004) — a movable position and
-/// his active skill's cooldown. Skill effects/use are added by #39.
+/// his automatic attack's cooldown (see [`GameState::resolve_wira_attack`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct WiraState {
     pub position: GridPosition,
     pub skill_cooldown: u32,
 }
 
-/// Flat damage Wira's active skill deals to every enemy within
-/// [`WIRA_SKILL_RANGE`] (Chebyshev distance) of his current position.
+/// Flat damage Wira's automatic attack deals to every enemy within
+/// [`WIRA_ATTACK_RANGE`] (Chebyshev distance) of his current position.
 /// Placeholder economy value (see [`TowerKind::place_cost`]): higher than
 /// any single tower tick (tier-3 `MenaraTombak` deals 10/tick, tier-3
 /// `MenaraPemanah` deals 6/tick) so the burst reads as a hero "ultimate"
 /// rather than another tower tick in manual playtest.
-pub const WIRA_SKILL_DAMAGE: u32 = 12;
+pub const WIRA_ATTACK_DAMAGE: u32 = 12;
 
-/// Range (Chebyshev distance, in cells) of Wira's active skill from his
+/// Range (Chebyshev distance, in cells) of Wira's automatic attack from his
 /// current position. Placeholder economy value: between `MenaraTombak`'s
 /// melee-only range (1) and `MenaraPemanah`'s ranged reach (3), so the
 /// burst visibly covers a small cluster of cells without matching the
 /// best tower's range outright.
-pub const WIRA_SKILL_RANGE: u32 = 2;
+pub const WIRA_ATTACK_RANGE: u32 = 2;
 
 /// Cooldown, in [`GameState::advance_tick`] calls (each
-/// [`TICK_DURATION_SECS`] long), before Wira's skill can be used again.
-/// Placeholder economy value: 6 ticks * 0.5s = 3.0s — long enough to read
-/// as "on cooldown" in a manual playtest, short enough to use more than
-/// once per wave.
-pub const WIRA_SKILL_COOLDOWN_TICKS: u32 = 6;
+/// [`TICK_DURATION_SECS`] long), before Wira can attack again once he's just
+/// hit something. Placeholder economy value: 6 ticks * 0.5s = 3.0s — long
+/// enough to read as "on cooldown" in a manual playtest, short enough to
+/// fire more than once per wave.
+pub const WIRA_ATTACK_COOLDOWN_TICKS: u32 = 6;
 
 /// Why a `move_wira` call was rejected. Mirrors [`TowerActionError`]: every
 /// rejection leaves `GameState` untouched.
@@ -369,23 +369,6 @@ pub enum WiraMoveError {
     CellOnPath,
     /// A tower already stands on the target cell.
     CellOccupied,
-}
-
-/// Why a `use_wira_skill` call was rejected. Mirrors [`TowerActionError`]:
-/// every rejection leaves `GameState` untouched.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum WiraSkillError {
-    /// [`WiraState::skill_cooldown`] is still greater than zero.
-    OnCooldown,
-}
-
-/// Summary of what [`GameState::use_wira_skill`] did, so callers (and
-/// tests) can assert the `AoE` actually landed without re-deriving it from
-/// `enemies` themselves.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct WiraSkillEffect {
-    /// How many enemies were within [`WIRA_SKILL_RANGE`] and took damage.
-    pub enemies_hit: u32,
 }
 
 /// The full simulation state for one Titah Senja level: grid, fixed path,
@@ -401,6 +384,12 @@ pub struct GameState {
     pub towers: Vec<PlacedTower>,
     pub enemies: Vec<EnemyUnit>,
     pub wira: WiraState,
+    /// Enemy positions Wira's automatic attack hit on the most recent
+    /// `advance_tick` call (see [`GameState::resolve_wira_attack`]), empty
+    /// otherwise. Purely a hand-off to the Bevy layer for
+    /// `sync::spawn_attack_projectiles`'s visual feedback — nothing in
+    /// `GameState` itself reads it back.
+    pub wira_attack_targets: Vec<GridPosition>,
     /// Level-authored wave sequence (ADR-0004-style: level data, not
     /// hardcoded logic). Empty means no waves at all.
     pub waves: Vec<Wave>,
@@ -552,37 +541,6 @@ impl GameState {
         Ok(())
     }
 
-    /// Triggers Wira's active skill: an `AoE` damage burst that deals
-    /// [`WIRA_SKILL_DAMAGE`] to every enemy within [`WIRA_SKILL_RANGE`]
-    /// (Chebyshev distance) of Wira's current position, then starts
-    /// [`WIRA_SKILL_COOLDOWN_TICKS`] of cooldown. Mirrors
-    /// [`GameState::resolve_tower_damage`]'s `AoE` idiom, centered on
-    /// `self.wira.position` instead of a tower. Succeeds (and still starts
-    /// the cooldown) even when no enemy is in range.
-    ///
-    /// # Errors
-    ///
-    /// Rejects (leaving `self` untouched) while
-    /// [`WiraState::skill_cooldown`] is still greater than zero.
-    pub fn use_wira_skill(&mut self) -> Result<WiraSkillEffect, WiraSkillError> {
-        if self.wira.skill_cooldown > 0 {
-            return Err(WiraSkillError::OnCooldown);
-        }
-
-        let range = i32::try_from(WIRA_SKILL_RANGE).unwrap_or(i32::MAX);
-        let damage = i32::try_from(WIRA_SKILL_DAMAGE).unwrap_or(i32::MAX);
-        let mut enemies_hit = 0u32;
-        for enemy in &mut self.enemies {
-            if chebyshev_distance(self.wira.position, enemy.position) <= range {
-                enemy.hp -= damage;
-                enemies_hit += 1;
-            }
-        }
-
-        self.wira.skill_cooldown = WIRA_SKILL_COOLDOWN_TICKS;
-        Ok(WiraSkillEffect { enemies_hit })
-    }
-
     /// Ends the current countdown early and starts `waves[wave_index]`
     /// immediately, awarding [`EARLY_WAVE_BONUS_EMAS`] for skipping the
     /// wait. Returns the bonus awarded.
@@ -612,23 +570,46 @@ impl GameState {
     /// Advances the simulation by `dt` seconds: spawns any enemies now due
     /// from the active wave (and advances the wave countdown/auto-starts
     /// the next wave when it elapses), moves enemies along the fixed path,
-    /// resolves tower damage against enemies in range, removes dead
-    /// enemies (awarding Emas), and removes gate-reaching enemies
-    /// (reducing Nyawa Rakyat).
+    /// resolves tower damage and Wira's automatic attack against enemies in
+    /// range, removes dead enemies (awarding Emas), and removes
+    /// gate-reaching enemies (reducing Nyawa Rakyat).
     pub fn advance_tick(&mut self, dt: f32) {
         self.advance_wave_timer(dt);
         self.move_enemies(dt);
         self.resolve_tower_damage();
-        self.tick_wira_cooldown();
+        self.resolve_wira_attack();
         self.resolve_deaths();
     }
 
-    /// Decrements `wira.skill_cooldown` by one tick, saturating at zero.
-    /// Cooldown is tick-counted (not seconds), matching how tower damage is
-    /// calibrated as "per tick" at [`TICK_DURATION_SECS`] rather than per
-    /// `dt`-second call.
-    fn tick_wira_cooldown(&mut self) {
-        self.wira.skill_cooldown = self.wira.skill_cooldown.saturating_sub(1);
+    /// Resolves Wira's automatic attack for one tick. While
+    /// `wira.skill_cooldown` is above zero, only decrements it (cooldown is
+    /// tick-counted, not seconds, matching how tower damage is calibrated as
+    /// "per tick" at [`TICK_DURATION_SECS`] rather than per `dt`-second
+    /// call). Once it's zero, Wira attacks the instant an enemy is within
+    /// [`WIRA_ATTACK_RANGE`], dealing [`WIRA_ATTACK_DAMAGE`] to every enemy
+    /// in range and restarting the cooldown — staying ready (cooldown 0)
+    /// rather than firing at nothing when no enemy is near, unlike a
+    /// player-triggered skill that always consumes its use.
+    /// [`GameState::wira_attack_targets`] records who was just hit, purely
+    /// for `sync::spawn_attack_projectiles`'s visual feedback.
+    fn resolve_wira_attack(&mut self) {
+        self.wira_attack_targets.clear();
+        if self.wira.skill_cooldown > 0 {
+            self.wira.skill_cooldown -= 1;
+            return;
+        }
+
+        let range = i32::try_from(WIRA_ATTACK_RANGE).unwrap_or(i32::MAX);
+        let damage = i32::try_from(WIRA_ATTACK_DAMAGE).unwrap_or(i32::MAX);
+        for enemy in &mut self.enemies {
+            if chebyshev_distance(self.wira.position, enemy.position) <= range {
+                enemy.hp -= damage;
+                self.wira_attack_targets.push(enemy.position);
+            }
+        }
+        if !self.wira_attack_targets.is_empty() {
+            self.wira.skill_cooldown = WIRA_ATTACK_COOLDOWN_TICKS;
+        }
     }
 
     /// Ticks the countdown/spawn timer down by `dt` and, each time it
@@ -816,6 +797,7 @@ mod tests {
                 position: GridPosition { x: 0, y: 1 },
                 skill_cooldown: 0,
             },
+            wira_attack_targets: Vec::new(),
             waves: Vec::new(),
             wave_index: 0,
             wave_timer: 0.0,
@@ -1158,6 +1140,9 @@ mod tests {
     fn enemy_takes_tower_damage_from_towers_in_range_each_tick() {
         let mut state = minimal_state();
         state.emas = 100;
+        // Out of Wira's `WIRA_ATTACK_RANGE` so his automatic attack doesn't
+        // add unrelated damage — this test is only about tower damage.
+        state.wira.position = GridPosition { x: -10, y: -10 };
         state
             .place_tower(GridPosition { x: 1, y: 0 }, TowerKind::MenaraTombak)
             .expect("placement on an open cell should succeed");
@@ -1179,6 +1164,9 @@ mod tests {
     fn enemy_out_of_tower_range_is_not_damaged() {
         let mut state = minimal_state();
         state.emas = 100;
+        // Out of Wira's `WIRA_ATTACK_RANGE` so his automatic attack doesn't
+        // add unrelated damage — this test is only about tower range.
+        state.wira.position = GridPosition { x: -10, y: -10 };
         state
             .place_tower(GridPosition { x: 0, y: 0 }, TowerKind::MenaraTombak)
             .expect("placement on an open cell should succeed");
@@ -1199,6 +1187,9 @@ mod tests {
     fn tower_damage_applies_to_every_enemy_in_range_within_one_tick() {
         let mut state = minimal_state();
         state.emas = 100;
+        // Out of Wira's `WIRA_ATTACK_RANGE` so his automatic attack doesn't
+        // add unrelated damage — this test is only about tower damage.
+        state.wira.position = GridPosition { x: -10, y: -10 };
         state
             .place_tower(GridPosition { x: 0, y: 0 }, TowerKind::MenaraPemanah)
             .expect("placement on an open cell should succeed");
@@ -1564,7 +1555,7 @@ mod tests {
     }
 
     #[test]
-    fn use_wira_skill_damages_enemies_within_range_and_starts_cooldown() {
+    fn wira_attacks_enemy_already_in_range_on_first_tick() {
         let mut state = minimal_state();
         state.enemies.push(EnemyUnit {
             kind: EnemyKind::PrajuritRival,
@@ -1574,23 +1565,21 @@ mod tests {
             progress: 0.0,
         });
 
-        let effect = state
-            .use_wira_skill()
-            .expect("skill should succeed while off cooldown");
+        state.advance_tick(TICK_DURATION_SECS);
 
-        assert_eq!(effect, WiraSkillEffect { enemies_hit: 1 });
         assert_eq!(
             state.enemies[0].hp,
-            EnemyKind::PrajuritRival.max_hp() - i32::try_from(WIRA_SKILL_DAMAGE).unwrap()
+            EnemyKind::PrajuritRival.max_hp() - i32::try_from(WIRA_ATTACK_DAMAGE).unwrap()
         );
-        assert_eq!(state.wira.skill_cooldown, WIRA_SKILL_COOLDOWN_TICKS);
+        assert_eq!(state.wira.skill_cooldown, WIRA_ATTACK_COOLDOWN_TICKS);
+        assert_eq!(state.wira_attack_targets, vec![state.wira.position]);
     }
 
     #[test]
-    fn use_wira_skill_ignores_enemies_outside_range() {
+    fn wira_ignores_enemies_outside_range() {
         let mut state = minimal_state();
         let far_position = GridPosition {
-            x: state.wira.position.x + i32::try_from(WIRA_SKILL_RANGE).unwrap() + 1,
+            x: state.wira.position.x + i32::try_from(WIRA_ATTACK_RANGE).unwrap() + 1,
             y: state.wira.position.y,
         };
         state.enemies.push(EnemyUnit {
@@ -1601,70 +1590,116 @@ mod tests {
             progress: 0.0,
         });
 
-        let effect = state
-            .use_wira_skill()
-            .expect("skill should succeed while off cooldown");
-
-        assert_eq!(effect, WiraSkillEffect { enemies_hit: 0 });
-        assert_eq!(state.enemies[0].hp, EnemyKind::PrajuritRival.max_hp());
-        assert_eq!(state.wira.skill_cooldown, WIRA_SKILL_COOLDOWN_TICKS);
-    }
-
-    #[test]
-    fn use_wira_skill_with_no_enemies_still_sets_cooldown() {
-        let mut state = minimal_state();
-
-        let effect = state
-            .use_wira_skill()
-            .expect("skill should succeed even with nothing to hit");
-
-        assert_eq!(effect, WiraSkillEffect { enemies_hit: 0 });
-        assert_eq!(state.wira.skill_cooldown, WIRA_SKILL_COOLDOWN_TICKS);
-    }
-
-    #[test]
-    fn use_wira_skill_rejected_while_on_cooldown_leaving_state_unchanged() {
-        let mut state = minimal_state();
-        state
-            .use_wira_skill()
-            .expect("first use while off cooldown should succeed");
-
-        let before = state.clone();
-        assert_eq!(state.use_wira_skill(), Err(WiraSkillError::OnCooldown));
-        assert_eq!(state, before);
-    }
-
-    #[test]
-    fn wira_skill_cooldown_counts_down_each_tick_and_saturates_at_zero() {
-        let mut state = minimal_state();
-        state
-            .use_wira_skill()
-            .expect("first use while off cooldown should succeed");
-        assert_eq!(state.wira.skill_cooldown, WIRA_SKILL_COOLDOWN_TICKS);
-
-        for _ in 0..WIRA_SKILL_COOLDOWN_TICKS {
-            state.advance_tick(TICK_DURATION_SECS);
-        }
-        assert_eq!(state.wira.skill_cooldown, 0);
-
-        // Further ticks must not underflow the unsigned counter.
         state.advance_tick(TICK_DURATION_SECS);
+
+        assert_eq!(state.enemies[0].hp, EnemyKind::PrajuritRival.max_hp());
         assert_eq!(state.wira.skill_cooldown, 0);
+        assert!(state.wira_attack_targets.is_empty());
     }
 
     #[test]
-    fn use_wira_skill_succeeds_again_once_cooldown_reaches_zero() {
+    fn wira_hits_enemy_at_exact_range_boundary() {
         let mut state = minimal_state();
-        state
-            .use_wira_skill()
-            .expect("first use while off cooldown should succeed");
+        let boundary_position = GridPosition {
+            x: state.wira.position.x + i32::try_from(WIRA_ATTACK_RANGE).unwrap(),
+            y: state.wira.position.y,
+        };
+        state.enemies.push(EnemyUnit {
+            kind: EnemyKind::PrajuritRival,
+            hp: EnemyKind::PrajuritRival.max_hp(),
+            position: boundary_position,
+            path_index: 0,
+            progress: 0.0,
+        });
 
-        for _ in 0..WIRA_SKILL_COOLDOWN_TICKS {
-            state.advance_tick(TICK_DURATION_SECS);
+        state.advance_tick(TICK_DURATION_SECS);
+
+        assert_eq!(
+            state.enemies[0].hp,
+            EnemyKind::PrajuritRival.max_hp() - i32::try_from(WIRA_ATTACK_DAMAGE).unwrap()
+        );
+    }
+
+    #[test]
+    fn wira_hits_multiple_enemies_in_range_same_tick() {
+        let mut state = minimal_state();
+        let near = state.wira.position;
+        let far_position = GridPosition {
+            x: state.wira.position.x + i32::try_from(WIRA_ATTACK_RANGE).unwrap() + 1,
+            y: state.wira.position.y,
+        };
+        for position in [near, far_position] {
+            state.enemies.push(EnemyUnit {
+                kind: EnemyKind::PrajuritRival,
+                hp: EnemyKind::PrajuritRival.max_hp(),
+                position,
+                path_index: 0,
+                progress: 0.0,
+            });
         }
 
-        assert!(state.use_wira_skill().is_ok());
-        assert_eq!(state.wira.skill_cooldown, WIRA_SKILL_COOLDOWN_TICKS);
+        state.advance_tick(TICK_DURATION_SECS);
+
+        assert_eq!(
+            state.enemies[0].hp,
+            EnemyKind::PrajuritRival.max_hp() - i32::try_from(WIRA_ATTACK_DAMAGE).unwrap()
+        );
+        assert_eq!(state.enemies[1].hp, EnemyKind::PrajuritRival.max_hp());
+        assert_eq!(state.wira_attack_targets, vec![near]);
+    }
+
+    #[test]
+    fn wira_does_not_attack_again_until_cooldown_elapses() {
+        let mut state = minimal_state();
+        // A stationary "path" (every cell is Wira's position) so `move_enemies`
+        // can advance `path_index` across the several ticks this test runs
+        // without the enemy's actual position changing or it ever reaching
+        // the gate — this test is only about attack/cooldown timing, not
+        // pathing.
+        state.path = vec![state.wira.position; 20];
+        // Deliberately high HP (rather than `EnemyKind::PrajuritRival::max_hp()`,
+        // which is 20 — less than two `WIRA_ATTACK_DAMAGE` hits) so the enemy
+        // survives both attacks this test exercises; dying and being removed
+        // by `resolve_deaths` would make the later `state.enemies[0]` index
+        // panic instead of testing cooldown gating.
+        state.enemies.push(EnemyUnit {
+            kind: EnemyKind::PrajuritRival,
+            hp: 100,
+            position: state.wira.position,
+            path_index: 0,
+            progress: 0.0,
+        });
+        state.advance_tick(TICK_DURATION_SECS);
+        let hp_after_first_hit = state.enemies[0].hp;
+
+        // `resolve_wira_attack` only decrements the cooldown while it's
+        // above zero (never attacking on that same tick), so it takes
+        // `WIRA_ATTACK_COOLDOWN_TICKS` silent ticks — not
+        // `WIRA_ATTACK_COOLDOWN_TICKS - 1` — before cooldown reaches zero
+        // and the *following* tick attacks again.
+        for _ in 0..WIRA_ATTACK_COOLDOWN_TICKS {
+            state.advance_tick(TICK_DURATION_SECS);
+            assert_eq!(state.enemies[0].hp, hp_after_first_hit);
+            assert!(state.wira_attack_targets.is_empty());
+        }
+
+        state.advance_tick(TICK_DURATION_SECS);
+        assert_eq!(
+            state.enemies[0].hp,
+            hp_after_first_hit - i32::try_from(WIRA_ATTACK_DAMAGE).unwrap()
+        );
+        assert_eq!(state.wira.skill_cooldown, WIRA_ATTACK_COOLDOWN_TICKS);
+    }
+
+    #[test]
+    fn wira_stays_ready_without_starting_cooldown_while_no_enemy_is_in_range() {
+        let mut state = minimal_state();
+
+        for _ in 0..10 {
+            state.advance_tick(TICK_DURATION_SECS);
+            assert_eq!(state.wira.skill_cooldown, 0);
+            assert!(state.wira_attack_targets.is_empty());
+        }
     }
 
     #[test]

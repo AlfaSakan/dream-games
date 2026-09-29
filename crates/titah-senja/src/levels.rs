@@ -42,6 +42,7 @@ impl LevelDefinition {
                 position: self.path[0],
                 skill_cooldown: 0,
             },
+            wira_attack_targets: Vec::new(),
             waves: self.waves.clone(),
             wave_index: 0,
             wave_timer,

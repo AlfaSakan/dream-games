@@ -5,7 +5,9 @@
 
 use bevy::prelude::*;
 
-use crate::components::{BuildingInfoPanel, BuildingSelectionPanel, Level, WiraSelected};
+use crate::components::{
+    BuildingInfoPanel, BuildingSelectionPanel, Level, WiraInfoPanel, WiraSelected,
+};
 use crate::render::world_to_cell;
 
 /// Advances the simulation by one fixed tick. Runs in `FixedUpdate`, not
@@ -71,23 +73,12 @@ pub fn reset_build_selection_panel(mut panel: ResMut<BuildingSelectionPanel>) {
     panel.0 = None;
 }
 
-/// `F` triggers Wira's active skill at his current position, mirroring
-/// `trigger_wave_early`'s `bypass_change_detection` pattern: `use_wira_skill`
-/// can `Err` (while on cooldown) without mutating state, so `Level` is only
-/// marked changed on an actual use.
-#[allow(clippy::needless_pass_by_value)] // Bevy systems require Res<T> by value, not &Res<T>
-pub fn trigger_wira_skill(keys: Res<ButtonInput<KeyCode>>, mut level: ResMut<Level>) {
-    if !keys.just_pressed(KeyCode::KeyF) {
-        return;
-    }
-    let mutated = level
-        .bypass_change_detection()
-        .state
-        .use_wira_skill()
-        .is_ok();
-    if mutated {
-        level.set_changed();
-    }
+/// `OnEnter(AppState::Playing)`: closes any Wira info panel left open when
+/// the previous playthrough ended, mirroring `reset_building_info_panel`'s
+/// reasoning — a fresh level shouldn't start with a stale panel eating the
+/// first grid click.
+pub fn reset_wira_info_panel(mut panel: ResMut<WiraInfoPanel>) {
+    panel.0 = false;
 }
 
 /// Left click on an empty, buildable cell opens the build-selection panel
@@ -97,8 +88,8 @@ pub fn trigger_wira_skill(keys: Res<ButtonInput<KeyCode>>, mut level: ResMut<Lev
 /// `screens::handle_building_info_click`, which owns the upgrade/sell
 /// themselves), and shift + left click sells it directly — unless Wira is
 /// currently selected (via `select_wira`) or the click lands on Wira's own
-/// cell, in which case it moves or selects him instead (see the Wira
-/// branches below, which take precedence over tower actions).
+/// cell, in which case it moves him or opens his info panel instead (see
+/// the Wira branches below, which take precedence over tower actions).
 #[allow(clippy::needless_pass_by_value)] // Bevy systems require Res<T> by value, not &Res<T>
 #[allow(clippy::too_many_arguments)] // Bevy systems take one param per resource/query, not a struct
 pub fn handle_grid_click(
@@ -109,19 +100,21 @@ pub fn handle_grid_click(
     mut wira_selected: ResMut<WiraSelected>,
     mut panel: ResMut<BuildingInfoPanel>,
     mut selection_panel: ResMut<BuildingSelectionPanel>,
+    mut wira_panel: ResMut<WiraInfoPanel>,
     mut level: ResMut<Level>,
 ) {
     if !buttons.just_pressed(MouseButton::Left) {
         return;
     }
-    // While either building panel is open it owns every click:
-    // `handle_building_info_click`/`handle_build_selection_click` (which run
-    // first) have already routed this one to a panel button or to closing
-    // the panel, so letting it fall through here would also place/sell a
-    // tower under the panel. The two panels share the same bottom band and
-    // are kept mutually exclusive by construction (see `BuildingInfoPanel`'s
-    // doc comment), so at most one of these is ever `Some` at a time.
-    if panel.0.is_some() || selection_panel.0.is_some() {
+    // While any of the three panels is open it owns every click:
+    // `handle_building_info_click`/`handle_build_selection_click`/
+    // `handle_wira_info_click` (which run first) have already routed this
+    // one to a panel button or to closing the panel, so letting it fall
+    // through here would also place/sell a tower or move Wira under the
+    // panel. All three share the same bottom band and are kept mutually
+    // exclusive by construction (see `BuildingInfoPanel`'s doc comment), so
+    // at most one of these is ever open at a time.
+    if panel.0.is_some() || selection_panel.0.is_some() || wira_panel.0 {
         return;
     }
     let Ok(window) = windows.single() else {
@@ -145,8 +138,10 @@ pub fn handle_grid_click(
     // click: a click while Wira is selected always means "move him here"
     // (success or rejection consumes the selection either way, so a
     // misclick doesn't get silently stuck in "selected" mode forever); a
-    // click on Wira's own cell while not selected means "select him"
-    // instead of falling through to tower placement/upgrade on that cell.
+    // click on Wira's own cell while not selected opens his info panel
+    // instead of falling through to tower placement/upgrade on that cell,
+    // mirroring how clicking a tower opens `BuildingInfoPanel` rather than
+    // acting immediately.
     if wira_selected.0 {
         let moved = level
             .bypass_change_detection()
@@ -160,7 +155,7 @@ pub fn handle_grid_click(
         return;
     }
     if cell == level.state.wira.position {
-        wira_selected.0 = true;
+        wira_panel.0 = true;
         return;
     }
 

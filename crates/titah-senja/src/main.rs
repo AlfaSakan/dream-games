@@ -11,12 +11,12 @@ mod sync;
 use bevy::prelude::*;
 use components::{
     AppState, BuildingInfoPanel, BuildingSelectionPanel, CurrentLevel, HoveredBuildOption, Level,
-    Progress, WiraSelected,
+    Progress, WiraInfoPanel, WiraSelected,
 };
 use game::TICK_DURATION_SECS;
 use input::{
     advance_game_tick, handle_grid_click, reset_build_selection_panel, reset_building_info_panel,
-    reset_wira_selection, select_wira, trigger_wave_early, trigger_wira_skill,
+    reset_wira_info_panel, reset_wira_selection, select_wira, trigger_wave_early,
 };
 use levels::babak_1_levels;
 use render::{spawn_camera, spawn_hud, spawn_level, spawn_nyawa_bar, spawn_wira};
@@ -24,10 +24,10 @@ use screens::{
     check_level_outcome, despawn_dialog_screen, despawn_end_screen, despawn_level_select,
     despawn_playing, handle_build_selection_click, handle_building_info_click,
     handle_dialog_click, handle_end_screen_click, handle_level_select_click,
-    reposition_dialog_on_resize, reposition_end_screen_on_resize,
+    handle_wira_info_click, reposition_dialog_on_resize, reposition_end_screen_on_resize,
     reposition_level_select_on_resize, spawn_defeat_screen, spawn_dialog_screen,
     spawn_level_select, spawn_victory_screen, sync_build_selection_panel,
-    sync_building_info_panel, track_build_option_hover,
+    sync_building_info_panel, sync_wira_info_panel, track_build_option_hover,
 };
 use sync::{
     reposition_hud_on_resize, spawn_attack_projectiles, sync_enemies, sync_gate_tile, sync_hud,
@@ -49,6 +49,7 @@ fn main() {
         .init_resource::<WiraSelected>()
         .init_resource::<BuildingInfoPanel>()
         .init_resource::<BuildingSelectionPanel>()
+        .init_resource::<WiraInfoPanel>()
         .init_resource::<HoveredBuildOption>()
         // `desktop_app()` sets `focused_mode: Reactive`, which stalls the
         // Update schedule between input events even while focused and being
@@ -96,6 +97,7 @@ fn main() {
                 reset_wira_selection,
                 reset_building_info_panel,
                 reset_build_selection_panel,
+                reset_wira_info_panel,
             )
                 .chain(),
         )
@@ -105,9 +107,10 @@ fn main() {
         // (including any wave auto-start, or the level resolving) are
         // visible to this frame's sync/outcome systems immediately below.
         // `spawn_attack_projectiles` runs right after the tick that just
-        // applied tower damage, since "in range this tick" and "just hit
-        // this tick" are the same set for this game's cooldown-free AoE
-        // combat (see its doc comment).
+        // applied tower damage and Wira's automatic attack. "In range this
+        // tick" and "just hit this tick" are the same set for tower AoE
+        // (cooldown-free), but not for Wira (who has a cooldown) — see its
+        // doc comment for how each branch derives what to show.
         .add_systems(
             FixedUpdate,
             (advance_game_tick, spawn_attack_projectiles, check_level_outcome)
@@ -126,9 +129,9 @@ fn main() {
                 // while a panel is open — the panel owns the click.
                 handle_building_info_click,
                 handle_build_selection_click,
+                handle_wira_info_click,
                 handle_grid_click,
                 trigger_wave_early,
-                trigger_wira_skill,
                 sync_towers,
                 sync_enemies,
                 sync_tower_range_indicator,
@@ -139,6 +142,7 @@ fn main() {
                 sync_hud,
                 sync_building_info_panel,
                 sync_build_selection_panel,
+                sync_wira_info_panel,
                 reposition_hud_on_resize,
             )
                 .chain()

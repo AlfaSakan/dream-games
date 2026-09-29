@@ -187,6 +187,26 @@ pub struct BuildingUpgradeButton;
 #[derive(Component)]
 pub struct BuildingSellButton;
 
+/// Whether the Wira info panel is open — set by clicking Wira's cell
+/// (`input::handle_grid_click`), mirroring [`BuildingInfoPanel`] but with no
+/// cell payload since there's only ever one Wira. Mutually exclusive with
+/// [`BuildingInfoPanel`]/[`BuildingSelectionPanel`] (see their shared panel
+/// guard in `input::handle_grid_click`). Reset on every
+/// `OnEnter(AppState::Playing)` (see `input::reset_wira_info_panel`) so a
+/// panel can't survive a retry.
+#[derive(Resource, Default)]
+pub struct WiraInfoPanel(pub bool);
+
+/// Marker on every entity making up the Wira info panel, so
+/// `screens::sync_wira_info_panel` can tear the whole panel down in one
+/// query before rebuilding it, mirroring [`BuildingInfoUi`].
+#[derive(Component)]
+pub struct WiraInfoUi;
+
+/// Marker on the Wira info panel's "Pindahkan" (move) button.
+#[derive(Component)]
+pub struct WiraMoveButton;
+
 /// Which empty cell the build-selection panel is currently offering
 /// archetypes for, or `None` when no panel is open. Opened by
 /// `input::handle_grid_click` in place of the old auto-build-on-click

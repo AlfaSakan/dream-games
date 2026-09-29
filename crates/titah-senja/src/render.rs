@@ -203,6 +203,12 @@ pub(crate) fn tower_color(kind: TowerKind) -> Color {
     }
 }
 
+/// `pub(crate)` so `sync::spawn_attack_projectiles` can color Wira's attack
+/// projectiles with the same color his sprite uses, mirroring `tower_color`.
+pub(crate) fn wira_color() -> Color {
+    WIRA_COLOR
+}
+
 fn enemy_color(kind: EnemyKind) -> Color {
     match kind {
         EnemyKind::PerampokBayangan => PERAMPOK_COLOR,
@@ -526,16 +532,16 @@ pub(crate) fn hud_text(state: &GameState) -> String {
         "Emas: {emas}   Nyawa Rakyat: {nyawa_rakyat}\n\
          klik sel kosong=pilih bangunan   klik menara=info   shift+klik=jual\n\
          {wave_line}   [Space] trigger wave early (+{EARLY_WAVE_BONUS_EMAS} Emas)\n\
-         {wira_line}   [W] select Wira, click=move   [F] use skill"
+         {wira_line}   [W] select Wira, click=move   klik Wira=info"
     )
 }
 
-/// Describes Wira's skill readiness for the HUD's status line.
+/// Describes Wira's automatic attack readiness for the HUD's status line.
 fn wira_status_text(state: &GameState) -> String {
     if state.wira.skill_cooldown > 0 {
-        format!("Wira skill: cooldown {} ticks", state.wira.skill_cooldown)
+        format!("Wira: cooldown {} ticks", state.wira.skill_cooldown)
     } else {
-        "Wira skill: ready".to_string()
+        "Wira: ready to attack".to_string()
     }
 }
 

@@ -11,7 +11,7 @@ use crate::game::{TowerKind, chebyshev_distance, tower_stats};
 use crate::render::{
     bar_fill_size, cell_to_world, gate_color, hud_layout, hud_text, nyawa_bar_layout, nyawa_ratio,
     spawn_enemy_sprite, spawn_projectile, spawn_tower_range_indicator, spawn_tower_sprite,
-    tower_color, window_half_extent,
+    tower_color, wira_color, window_half_extent,
 };
 
 /// Keeps the Emas/Nyawa Rakyat HUD text in sync with `GameState`.
@@ -216,15 +216,20 @@ pub fn sync_tower_range_indicator(
 
 /// Spawns one visual projectile per (tower, enemy) pair currently in range,
 /// right after `advance_game_tick` applies that same range check as instant
-/// damage (`game::resolve_tower_damage`). That function has no cooldown or
-/// single-target lock, so "in range this tick" and "just hit this tick" are
-/// exactly the same set — this re-reads the post-tick state to decide what
-/// to show rather than duplicating or guessing at combat rules. Purely
-/// cosmetic: it never touches `Level`, so it can't affect damage timing or
-/// balance. Doesn't follow the despawn-everything-and-respawn idiom other
-/// sync systems here use — each projectile is an independent, short-lived
-/// visual `update_projectiles` retires on its own, not a persistent set
-/// rebuilt from `Level`.
+/// damage (`game::resolve_tower_damage`), plus one projectile per enemy Wira
+/// just hit. Towers have no cooldown or single-target lock, so "in range
+/// this tick" and "just hit this tick" are exactly the same set — this
+/// re-reads the post-tick state to decide what to show rather than
+/// duplicating or guessing at combat rules. Wira, unlike towers, does have a
+/// cooldown (`game::GameState::resolve_wira_attack`), so a re-derived range
+/// check could show a projectile on a tick his cooldown actually blocked the
+/// hit — his branch instead reads `wira_attack_targets`, which
+/// `resolve_wira_attack` already populated with exactly who was hit this
+/// tick. Purely cosmetic: it never touches `Level`, so it can't affect
+/// damage timing or balance. Doesn't follow the despawn-everything-and-respawn
+/// idiom other sync systems here use — each projectile is an independent,
+/// short-lived visual `update_projectiles` retires on its own, not a
+/// persistent set rebuilt from `Level`.
 #[allow(clippy::needless_pass_by_value)] // Bevy systems require Res<T> by value, not &Res<T>
 pub fn spawn_attack_projectiles(mut commands: Commands, level: Res<Level>) {
     let state = &level.state;
@@ -239,6 +244,12 @@ pub fn spawn_attack_projectiles(mut commands: Commands, level: Res<Level>) {
                 spawn_projectile(&mut commands, origin, target, color);
             }
         }
+    }
+
+    let wira_origin = cell_to_world(state.wira.position, state.grid_width, state.grid_height);
+    for &target_cell in &state.wira_attack_targets {
+        let target = cell_to_world(target_cell, state.grid_width, state.grid_height);
+        spawn_projectile(&mut commands, wira_origin, target, wira_color());
     }
 }
 

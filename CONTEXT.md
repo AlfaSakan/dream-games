@@ -58,11 +58,11 @@ The fictional Nusantara-inspired kingdom defended by the player in Titah Senja. 
 _Avoid_: the kingdom (ambiguous once other kingdoms are mentioned in dialogue/lore)
 
 **Wira**:
-The player's protagonist in Titah Senja — a rakyat jelata (commoner) orphan of unknown parentage who rises through Rank and is ultimately granted the Titah Senja (decree), leading Suryanagari's defense against the Babak III coalition. His parentage is a deliberate, permanent mystery: never resolved in the story, so his rise reads as earned rather than owed to hidden lineage. Also the game's hero unit — placed and acted on the map with active, cooldown-based skills that grow with his Rank, distinct from the passive Tower Archetypes.
+The player's protagonist in Titah Senja — a rakyat jelata (commoner) orphan of unknown parentage who rises through Rank and is ultimately granted the Titah Senja (decree), leading Suryanagari's defense against the Babak III coalition. His parentage is a deliberate, permanent mystery: never resolved in the story, so his rise reads as earned rather than owed to hidden lineage. Also the game's hero unit — placed and repositioned on the map by the player, with automatic, cooldown-based attacks that grow with his Rank, distinct from the passive, fixed Tower Archetypes.
 _Avoid_: the hero, the player character (when Wira specifically is meant)
 
 **Tower Archetype**:
-A category of placeable, passive defense structure in Titah Senja, distinguished by combat role (DPS, status-effect, AoE/splash, support/buff, sniper, or ultimate/aura), the Rank at which it unlocks, and a 3-tier upgrade path. Distinct from Wira, who is player-directed and active rather than passive.
+A category of placeable, passive defense structure in Titah Senja, distinguished by combat role (DPS, status-effect, AoE/splash, support/buff, sniper, or ultimate/aura), the Rank at which it unlocks, and a 3-tier upgrade path. Distinct from Wira, who is player-directed and mobile rather than a fixed emplacement.
 _Avoid_: tower type, turret
 
 **Titah Senja (decree)**:
@@ -102,7 +102,7 @@ Prajurit Rival's identity from Babak V onward, once their kingdom joins Sang Kel
 _Avoid_: coalition soldiers, rival soldiers (once allied, "rival" no longer fits)
 
 **Rank**:
-Wira's meta-progression tier — Prajurit, Kopral, Kapten, Komandan, then Panglima — advanced once per Babak completed (5 Babak, 5 Rank). Each Rank unlocks new Tower Archetypes and/or Wira's active skills, tying narrative progression and gameplay progression to the same axis. Distinct from the Titah Senja (decree), which is a separate narrative beat layered on top at Babak V rather than a sixth Rank.
+Wira's meta-progression tier — Prajurit, Kopral, Kapten, Komandan, then Panglima — advanced once per Babak completed (5 Babak, 5 Rank). Each Rank unlocks new Tower Archetypes and/or upgrades to Wira's automatic attack, tying narrative progression and gameplay progression to the same axis. Distinct from the Titah Senja (decree), which is a separate narrative beat layered on top at Babak V rather than a sixth Rank.
 _Avoid_: level (ambiguous with dungeon/stage level), title
 
 **Babak**:
