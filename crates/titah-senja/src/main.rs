@@ -1,4 +1,5 @@
 mod components;
+mod dialog;
 mod game;
 mod input;
 mod levels;
@@ -17,9 +18,9 @@ use input::{
 use levels::babak_1_levels;
 use render::{spawn_camera, spawn_hud, spawn_level, spawn_wira};
 use screens::{
-    check_level_outcome, despawn_end_screen, despawn_level_select, despawn_playing,
-    handle_end_screen_click, handle_level_select_click, spawn_defeat_screen, spawn_level_select,
-    spawn_victory_screen,
+    check_level_outcome, despawn_dialog_screen, despawn_end_screen, despawn_level_select,
+    despawn_playing, handle_dialog_click, handle_end_screen_click, handle_level_select_click,
+    spawn_defeat_screen, spawn_dialog_screen, spawn_level_select, spawn_victory_screen,
 };
 use sync::{sync_enemies, sync_hud, sync_towers, sync_wira};
 
@@ -104,6 +105,12 @@ fn main() {
             )
                 .chain()
                 .run_if(in_state(AppState::Playing)),
+        )
+        .add_systems(OnEnter(AppState::Dialog), spawn_dialog_screen)
+        .add_systems(OnExit(AppState::Dialog), despawn_dialog_screen)
+        .add_systems(
+            Update,
+            handle_dialog_click.run_if(in_state(AppState::Dialog)),
         )
         .add_systems(OnEnter(AppState::Victory), spawn_victory_screen)
         .add_systems(OnExit(AppState::Victory), despawn_end_screen)
