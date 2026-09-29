@@ -12,6 +12,9 @@ pub enum AppState {
     #[default]
     LevelSelect,
     Playing,
+    /// A narrative dialog is on screen — see `dialog::PendingDialog` for
+    /// which one and what happens once it's dismissed.
+    Dialog,
     Victory,
     Defeat,
 }
@@ -87,6 +90,26 @@ pub struct LevelSelectUi;
 /// `screens::despawn_end_screen`.
 #[derive(Component)]
 pub struct EndScreenUi;
+
+/// Marker on every entity belonging to the dialog screen, for
+/// `screens::despawn_dialog_screen`.
+#[derive(Component)]
+pub struct DialogUi;
+
+/// Marker on the dialog screen's portrait sprite, so `screens::handle_dialog_click`
+/// can recolor it in place as the dialog advances, instead of despawn/respawn.
+#[derive(Component)]
+pub struct DialogPortrait;
+
+/// Marker on the dialog screen's speaker-name text, updated in place as the
+/// dialog advances.
+#[derive(Component)]
+pub struct DialogSpeakerText;
+
+/// Marker on the dialog screen's line text, updated in place as the dialog
+/// advances.
+#[derive(Component)]
+pub struct DialogLineText;
 
 /// Marker on the sprite standing in for Wira, so `sync_wira` can find and
 /// reposition it.

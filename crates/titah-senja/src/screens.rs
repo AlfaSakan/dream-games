@@ -7,9 +7,13 @@
 
 use bevy::prelude::*;
 
-use crate::components::{AppState, CurrentLevel, EndScreenUi, Level, LevelSelectUi, Progress};
+use crate::components::{
+    AppState, CurrentLevel, DialogLineText, DialogPortrait, DialogSpeakerText, DialogUi,
+    EndScreenUi, Level, LevelSelectUi, Progress,
+};
+use crate::dialog::{DialogOutcome, PendingDialog, recruitment_dialog, resolution_dialog};
 use crate::game::LevelOutcome;
-use crate::levels::babak_1_levels;
+use crate::levels::{BABAK_I_LEVEL_COUNT, babak_1_levels};
 use crate::progress;
 
 /// Shared size for every clickable region on the level-select and
@@ -114,6 +118,7 @@ pub fn spawn_level_select(mut commands: Commands, progress: Res<Progress>) {
 #[allow(clippy::needless_pass_by_value)] // Bevy systems require Res<T> by value, not &Res<T>
 #[allow(clippy::too_many_arguments)] // Bevy systems take one param per resource/query, not a struct
 pub fn handle_level_select_click(
+    mut commands: Commands,
     mouse: Res<ButtonInput<MouseButton>>,
     windows: Query<&Window>,
     cameras: Query<(&Camera, &GlobalTransform)>,
@@ -135,7 +140,15 @@ pub fn handle_level_select_click(
         }
         current_level.0 = card.index;
         level.state = babak_1_levels()[card.index].build();
-        next_state.set(AppState::Playing);
+        if card.index == 0 {
+            commands.insert_resource(PendingDialog {
+                dialog: recruitment_dialog(),
+                outcome: DialogOutcome::EnterPlaying,
+            });
+            next_state.set(AppState::Dialog);
+        } else {
+            next_state.set(AppState::Playing);
+        }
         return;
     }
 }
@@ -152,6 +165,7 @@ pub fn despawn_level_select(mut commands: Commands, query: Query<Entity, With<Le
 /// screens. A pure read of `Level` — see `GameState::outcome`.
 #[allow(clippy::needless_pass_by_value)] // Bevy systems require Res<T> by value, not &Res<T>
 pub fn check_level_outcome(
+    mut commands: Commands,
     level: Res<Level>,
     current_level: Res<CurrentLevel>,
     mut progress: ResMut<Progress>,
@@ -161,7 +175,15 @@ pub fn check_level_outcome(
         LevelOutcome::Victory => {
             progress.0.mark_cleared(current_level.0);
             progress::save(progress.0);
-            next_state.set(AppState::Victory);
+            if current_level.0 == BABAK_I_LEVEL_COUNT - 1 {
+                commands.insert_resource(PendingDialog {
+                    dialog: resolution_dialog(),
+                    outcome: DialogOutcome::EnterVictory,
+                });
+                next_state.set(AppState::Dialog);
+            } else {
+                next_state.set(AppState::Victory);
+            }
         }
         LevelOutcome::Defeat => next_state.set(AppState::Defeat),
         LevelOutcome::InProgress => {}
@@ -240,7 +262,9 @@ pub fn spawn_defeat_screen(mut commands: Commands) {
 /// Click handling shared by `Victory` and `Defeat`: retry rebuilds the same
 /// level and returns to `Playing`; back-to-select goes to `LevelSelect`.
 #[allow(clippy::needless_pass_by_value)] // Bevy systems require Res<T> by value, not &Res<T>
+#[allow(clippy::too_many_arguments)] // Bevy systems take one param per resource/query, not a struct
 pub fn handle_end_screen_click(
+    mut commands: Commands,
     mouse: Res<ButtonInput<MouseButton>>,
     windows: Query<&Window>,
     cameras: Query<(&Camera, &GlobalTransform)>,
@@ -259,7 +283,15 @@ pub fn handle_end_screen_click(
         match action {
             EndScreenButton::Retry => {
                 level.state = babak_1_levels()[current_level.0].build();
-                next_state.set(AppState::Playing);
+                if current_level.0 == 0 {
+                    commands.insert_resource(PendingDialog {
+                        dialog: recruitment_dialog(),
+                        outcome: DialogOutcome::EnterPlaying,
+                    });
+                    next_state.set(AppState::Dialog);
+                } else {
+                    next_state.set(AppState::Playing);
+                }
             }
             EndScreenButton::BackToSelect => next_state.set(AppState::LevelSelect),
         }
@@ -269,6 +301,119 @@ pub fn handle_end_screen_click(
 
 /// `OnExit(AppState::Victory)` / `OnExit(AppState::Defeat)`.
 pub fn despawn_end_screen(mut commands: Commands, query: Query<Entity, With<EndScreenUi>>) {
+    for entity in &query {
+        commands.entity(entity).despawn();
+    }
+}
+
+const DIALOG_PORTRAIT_SIZE: Vec2 = Vec2::new(160.0, 160.0);
+const DIALOG_PORTRAIT_X: f32 = -220.0;
+const DIALOG_TEXT_X: f32 = -60.0;
+
+fn portrait_color(color: (u8, u8, u8)) -> Color {
+    Color::srgb_u8(color.0, color.1, color.2)
+}
+
+/// `OnEnter(AppState::Dialog)`: renders the current line of `PendingDialog`
+/// as a portrait quad plus speaker/line text, following the same
+/// hand-rolled-`Sprite`-and-`Text2d` idiom as every other screen in this
+/// module. Panics if entered without a `PendingDialog` inserted — that would
+/// be a caller bug in `screens.rs`, not a runtime condition to recover from.
+#[allow(clippy::needless_pass_by_value)] // Bevy systems require Res<T> by value, not &Res<T>
+pub fn spawn_dialog_screen(mut commands: Commands, pending: Res<PendingDialog>) {
+    let line = pending
+        .dialog
+        .current_line()
+        .expect("AppState::Dialog entered with an already-finished dialog");
+
+    commands.spawn((
+        Sprite {
+            color: portrait_color(line.portrait_color),
+            custom_size: Some(DIALOG_PORTRAIT_SIZE),
+            ..default()
+        },
+        Transform::from_xyz(DIALOG_PORTRAIT_X, 20.0, 0.0),
+        DialogUi,
+        DialogPortrait,
+    ));
+    commands.spawn((
+        Text2d::new(line.speaker),
+        TextFont {
+            font_size: 22.0,
+            ..default()
+        },
+        TextColor(Color::WHITE),
+        Transform::from_xyz(DIALOG_TEXT_X, 90.0, 1.0),
+        DialogUi,
+        DialogSpeakerText,
+    ));
+    commands.spawn((
+        Text2d::new(line.text),
+        TextFont {
+            font_size: 20.0,
+            ..default()
+        },
+        TextColor(Color::WHITE),
+        Transform::from_xyz(DIALOG_TEXT_X, 40.0, 1.0),
+        DialogUi,
+        DialogLineText,
+    ));
+    commands.spawn((
+        Text2d::new("(klik untuk lanjut)"),
+        TextFont {
+            font_size: 16.0,
+            ..default()
+        },
+        TextColor(Color::srgb(0.7, 0.7, 0.7)),
+        Transform::from_xyz(0.0, -140.0, 1.0),
+        DialogUi,
+    ));
+}
+
+/// Any left click anywhere advances the dialog — this is a narrative box,
+/// not a multi-choice menu, so unlike `click_world_position`'s users
+/// elsewhere in this module there's no hit-test target for the player to
+/// aim at.
+#[allow(clippy::needless_pass_by_value)] // Bevy systems require Res<T> by value, not &Res<T>
+#[allow(clippy::too_many_arguments)] // Bevy systems take one param per resource/query, not a struct
+pub fn handle_dialog_click(
+    mut commands: Commands,
+    mouse: Res<ButtonInput<MouseButton>>,
+    mut pending: ResMut<PendingDialog>,
+    mut next_state: ResMut<NextState<AppState>>,
+    mut portraits: Query<&mut Sprite, With<DialogPortrait>>,
+    mut speaker_text: Query<&mut Text2d, (With<DialogSpeakerText>, Without<DialogLineText>)>,
+    mut line_text: Query<&mut Text2d, (With<DialogLineText>, Without<DialogSpeakerText>)>,
+) {
+    if !mouse.just_pressed(MouseButton::Left) {
+        return;
+    }
+    pending.dialog.advance();
+    if pending.dialog.is_finished() {
+        match pending.outcome {
+            DialogOutcome::EnterPlaying => next_state.set(AppState::Playing),
+            DialogOutcome::EnterVictory => next_state.set(AppState::Victory),
+        }
+        commands.remove_resource::<PendingDialog>();
+        return;
+    }
+    let line = pending
+        .dialog
+        .current_line()
+        .expect("just advanced a non-finished dialog, so a current line must exist");
+    if let Ok(mut sprite) = portraits.single_mut() {
+        sprite.color = portrait_color(line.portrait_color);
+    }
+    if let Ok(mut text) = speaker_text.single_mut() {
+        *text = Text2d::new(line.speaker);
+    }
+    if let Ok(mut text) = line_text.single_mut() {
+        *text = Text2d::new(line.text);
+    }
+}
+
+/// `OnExit(AppState::Dialog)`.
+pub fn despawn_dialog_screen(mut commands: Commands, query: Query<Entity, With<DialogUi>>) {
     for entity in &query {
         commands.entity(entity).despawn();
     }
