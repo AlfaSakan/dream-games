@@ -11,8 +11,9 @@ use bevy::text::TextBounds;
 use bevy::window::WindowResized;
 
 use crate::components::{
-    AppState, ClickableSize, CurrentLevel, DialogLineText, DialogPortrait, DialogSpeakerText,
-    DialogUi, EndScreenUi, Level, LevelSelectUi, Progress,
+    AppState, ClickableSize, CurrentLevel, DialogLineText, DialogNameplateBorder,
+    DialogNameplateFill, DialogPanelBorder, DialogPanelFill, DialogPortrait, DialogPromptText,
+    DialogSpeakerText, DialogUi, EndScreenUi, Level, LevelSelectUi, Progress,
 };
 use crate::dialog::{DialogOutcome, PendingDialog, recruitment_dialog, resolution_dialog};
 use crate::game::LevelOutcome;
@@ -437,39 +438,108 @@ pub fn despawn_end_screen(mut commands: Commands, query: Query<Entity, With<EndS
 }
 
 const DIALOG_PORTRAIT_SIZE: Vec2 = Vec2::new(160.0, 160.0);
-/// Margin kept between the dialog block and the window's left/right edges.
+/// Margin kept between the dialog panel and the window's left/right/bottom
+/// edges — the panel spans the full window width minus this margin on each
+/// side, and sits this far above the bottom edge.
 const DIALOG_MARGIN: f32 = 32.0;
-/// Gap between the portrait's right edge and the speaker/body text block.
-const DIALOG_TEXT_GAP: f32 = 20.0;
-/// Caps how far left the portrait moves on a wide window, so the dialog
-/// keeps roughly its original look at common resolutions instead of
-/// drifting toward the far edge of an ultrawide window.
-const DIALOG_PORTRAIT_MAX_LEFT: f32 = -260.0;
+/// Fixed height of the bottom dialog panel, tall enough to frame the
+/// nameplate plus a couple of wrapped body-text lines and the prompt.
+const DIALOG_PANEL_HEIGHT: f32 = 200.0;
+/// Space kept between the panel's border and the name/body/prompt text it
+/// encloses.
+const DIALOG_PANEL_PADDING: f32 = 24.0;
+/// Border thickness, in world units, for both the dialog panel and the
+/// speaker nameplate — the visible border is the gap between each pair's
+/// larger (border-colored) and smaller (fill-colored) `Sprite`.
+const DIALOG_BORDER_WIDTH: f32 = 3.0;
+const DIALOG_PANEL_FILL_COLOR: Color = Color::srgb(0.1, 0.1, 0.15);
+const DIALOG_PANEL_BORDER_COLOR: Color = Color::srgb(0.5, 0.5, 0.6);
+const DIALOG_NAMEPLATE_FILL_COLOR: Color = Color::srgb(0.18, 0.18, 0.26);
+const DIALOG_NAMEPLATE_BORDER_COLOR: Color = Color::srgb(0.6, 0.6, 0.72);
+const DIALOG_NAMEPLATE_HEIGHT: f32 = 34.0;
+/// Rough per-character width used to size the nameplate to the speaker's
+/// name, since no text-measurement API is available outside `bevy_text`'s
+/// internals — consistent with this crate's existing placeholder-art idiom.
+const DIALOG_NAMEPLATE_CHAR_WIDTH: f32 = 13.0;
+const DIALOG_NAMEPLATE_H_PADDING: f32 = 24.0;
+const DIALOG_NAMEPLATE_MIN_WIDTH: f32 = 90.0;
+/// Gap between the nameplate's bottom edge and the body text below it.
+const DIALOG_BODY_TEXT_GAP: f32 = 16.0;
 
 fn portrait_color(color: (u8, u8, u8)) -> Color {
     Color::srgb_u8(color.0, color.1, color.2)
 }
 
-/// Dialog layout derived from the window's current half-extent. Replaces
-/// the old fixed `DIALOG_PORTRAIT_X`/`DIALOG_TEXT_X` pixel constants so the
-/// portrait/speaker/body block stays inside the window at any size, and the
-/// body text has a concrete width to wrap against.
+/// Dialog layout derived from the window's current half-extent: a
+/// bottom-anchored, (nearly) full-width panel with the portrait sitting
+/// outside it, flush above its top-left corner, and the nameplate/body/
+/// prompt text laid out inside it, top-left anchored.
 struct DialogLayout {
-    portrait_x: f32,
+    portrait_center: Vec2,
+    name_anchor_x: f32,
+    name_top_y: f32,
     text_x: f32,
+    text_top_y: f32,
     text_wrap_width: f32,
+    prompt_pos: Vec2,
+    panel_center: Vec2,
+    panel_size: Vec2,
 }
 
 fn dialog_layout(half: Vec2) -> DialogLayout {
-    let portrait_half_w = DIALOG_PORTRAIT_SIZE.x / 2.0;
-    let portrait_x = (-half.x + DIALOG_MARGIN + portrait_half_w).max(DIALOG_PORTRAIT_MAX_LEFT);
-    let text_x = portrait_x + portrait_half_w + DIALOG_TEXT_GAP;
-    let text_wrap_width = (half.x - DIALOG_MARGIN - text_x).max(120.0);
+    let panel_size = Vec2::new(2.0 * half.x - 2.0 * DIALOG_MARGIN, DIALOG_PANEL_HEIGHT);
+    let panel_center = Vec2::new(0.0, -half.y + DIALOG_MARGIN + panel_size.y / 2.0);
+    let panel_left = panel_center.x - panel_size.x / 2.0;
+    let panel_top = panel_center.y + panel_size.y / 2.0;
+    let panel_bottom = panel_center.y - panel_size.y / 2.0;
+
+    let portrait_center = Vec2::new(
+        panel_left + DIALOG_PORTRAIT_SIZE.x / 2.0,
+        panel_top + DIALOG_BORDER_WIDTH + DIALOG_PORTRAIT_SIZE.y / 2.0,
+    );
+
+    let name_anchor_x = panel_left + DIALOG_PANEL_PADDING;
+    let name_top_y = panel_top - DIALOG_PANEL_PADDING;
+
+    let text_x = panel_left + DIALOG_PANEL_PADDING;
+    let text_top_y = name_top_y - DIALOG_NAMEPLATE_HEIGHT - DIALOG_BODY_TEXT_GAP;
+    let text_wrap_width = panel_size.x - 2.0 * DIALOG_PANEL_PADDING;
+
+    let prompt_pos = Vec2::new(
+        panel_center.x + panel_size.x / 2.0 - DIALOG_PANEL_PADDING,
+        panel_bottom + DIALOG_PANEL_PADDING,
+    );
+
     DialogLayout {
-        portrait_x,
+        portrait_center,
+        name_anchor_x,
+        name_top_y,
         text_x,
+        text_top_y,
         text_wrap_width,
+        prompt_pos,
+        panel_center,
+        panel_size,
     }
+}
+
+/// The speaker nameplate's fill size, derived from the speaker name's
+/// length (see `DIALOG_NAMEPLATE_CHAR_WIDTH`'s doc comment).
+#[allow(clippy::cast_precision_loss)] // speaker names are a handful of chars, far below f32's mantissa
+fn nameplate_size(speaker: &str) -> Vec2 {
+    let width = (speaker.chars().count() as f32)
+        .mul_add(DIALOG_NAMEPLATE_CHAR_WIDTH, DIALOG_NAMEPLATE_H_PADDING);
+    Vec2::new(
+        width.max(DIALOG_NAMEPLATE_MIN_WIDTH),
+        DIALOG_NAMEPLATE_HEIGHT,
+    )
+}
+
+/// The nameplate's center point for a fill size of `size`, top-left
+/// anchored at `(anchor_x, top_y)` — matching `DialogSpeakerText`'s
+/// `Anchor::CenterLeft` at the same X and top edge at `top_y`.
+fn nameplate_center(anchor_x: f32, top_y: f32, size: Vec2) -> Vec2 {
+    Vec2::new(anchor_x + size.x / 2.0, top_y - size.y / 2.0)
 }
 
 /// `OnEnter(AppState::Dialog)`: renders the current line of `PendingDialog`
@@ -488,16 +558,58 @@ pub fn spawn_dialog_screen(
         .current_line()
         .expect("AppState::Dialog entered with an already-finished dialog");
     let layout = dialog_layout(window_half_extent(&windows));
+    let name_size = nameplate_size(line.speaker);
+    let name_center = nameplate_center(layout.name_anchor_x, layout.name_top_y, name_size);
 
+    commands.spawn((
+        Sprite {
+            color: DIALOG_PANEL_BORDER_COLOR,
+            custom_size: Some(layout.panel_size + Vec2::splat(2.0 * DIALOG_BORDER_WIDTH)),
+            ..default()
+        },
+        Transform::from_translation(layout.panel_center.extend(-0.2)),
+        DialogUi,
+        DialogPanelBorder,
+    ));
+    commands.spawn((
+        Sprite {
+            color: DIALOG_PANEL_FILL_COLOR,
+            custom_size: Some(layout.panel_size),
+            ..default()
+        },
+        Transform::from_translation(layout.panel_center.extend(-0.1)),
+        DialogUi,
+        DialogPanelFill,
+    ));
     commands.spawn((
         Sprite {
             color: portrait_color(line.portrait_color),
             custom_size: Some(DIALOG_PORTRAIT_SIZE),
             ..default()
         },
-        Transform::from_xyz(layout.portrait_x, 20.0, 0.0),
+        Transform::from_translation(layout.portrait_center.extend(0.0)),
         DialogUi,
         DialogPortrait,
+    ));
+    commands.spawn((
+        Sprite {
+            color: DIALOG_NAMEPLATE_BORDER_COLOR,
+            custom_size: Some(name_size + Vec2::splat(2.0 * DIALOG_BORDER_WIDTH)),
+            ..default()
+        },
+        Transform::from_translation(name_center.extend(0.8)),
+        DialogUi,
+        DialogNameplateBorder,
+    ));
+    commands.spawn((
+        Sprite {
+            color: DIALOG_NAMEPLATE_FILL_COLOR,
+            custom_size: Some(name_size),
+            ..default()
+        },
+        Transform::from_translation(name_center.extend(0.9)),
+        DialogUi,
+        DialogNameplateFill,
     ));
     commands.spawn((
         Text2d::new(line.speaker),
@@ -507,7 +619,7 @@ pub fn spawn_dialog_screen(
         },
         TextColor(Color::WHITE),
         Anchor::CenterLeft,
-        Transform::from_xyz(layout.text_x, 90.0, 1.0),
+        Transform::from_xyz(layout.name_anchor_x, name_center.y, 1.0),
         DialogUi,
         DialogSpeakerText,
     ));
@@ -520,7 +632,7 @@ pub fn spawn_dialog_screen(
         TextColor(Color::WHITE),
         Anchor::TopLeft,
         TextBounds::new_horizontal(layout.text_wrap_width),
-        Transform::from_xyz(layout.text_x, 40.0, 1.0),
+        Transform::from_xyz(layout.text_x, layout.text_top_y, 1.0),
         DialogUi,
         DialogLineText,
     ));
@@ -531,8 +643,10 @@ pub fn spawn_dialog_screen(
             ..default()
         },
         TextColor(Color::srgb(0.7, 0.7, 0.7)),
-        Transform::from_xyz(0.0, -140.0, 1.0),
+        Anchor::BottomRight,
+        Transform::from_translation(layout.prompt_pos.extend(1.0)),
         DialogUi,
+        DialogPromptText,
     ));
 }
 
@@ -540,6 +654,7 @@ pub fn spawn_dialog_screen(
 /// bails out immediately on a frame with no resize, and independently of
 /// `handle_dialog_click` since one reacts to clicks, the other to resizes.
 #[allow(clippy::type_complexity)] // disjoint marker-filtered queries, same idiom as handle_dialog_click
+#[allow(clippy::too_many_arguments)] // one query per dialog entity kind, matching this file's existing idiom
 pub fn reposition_dialog_on_resize(
     mut resize_events: EventReader<WindowResized>,
     windows: Query<&Window>,
@@ -549,6 +664,10 @@ pub fn reposition_dialog_on_resize(
             With<DialogPortrait>,
             Without<DialogSpeakerText>,
             Without<DialogLineText>,
+            Without<DialogPanelBorder>,
+            Without<DialogPanelFill>,
+            Without<DialogNameplateBorder>,
+            Without<DialogNameplateFill>,
         ),
     >,
     mut speaker_text: Query<
@@ -557,6 +676,10 @@ pub fn reposition_dialog_on_resize(
             With<DialogSpeakerText>,
             Without<DialogPortrait>,
             Without<DialogLineText>,
+            Without<DialogPanelBorder>,
+            Without<DialogPanelFill>,
+            Without<DialogNameplateBorder>,
+            Without<DialogNameplateFill>,
         ),
     >,
     mut line_text: Query<
@@ -565,6 +688,49 @@ pub fn reposition_dialog_on_resize(
             With<DialogLineText>,
             Without<DialogPortrait>,
             Without<DialogSpeakerText>,
+            Without<DialogPanelBorder>,
+            Without<DialogPanelFill>,
+            Without<DialogNameplateBorder>,
+            Without<DialogNameplateFill>,
+        ),
+    >,
+    mut panel_border: Query<
+        (&mut Transform, &mut Sprite),
+        (With<DialogPanelBorder>, Without<DialogPanelFill>),
+    >,
+    mut panel_fill: Query<
+        (&mut Transform, &mut Sprite),
+        (With<DialogPanelFill>, Without<DialogPanelBorder>),
+    >,
+    mut nameplate_border: Query<
+        (&mut Transform, &Sprite),
+        (
+            With<DialogNameplateBorder>,
+            Without<DialogNameplateFill>,
+            Without<DialogPanelBorder>,
+            Without<DialogPanelFill>,
+        ),
+    >,
+    mut nameplate_fill: Query<
+        (&mut Transform, &Sprite),
+        (
+            With<DialogNameplateFill>,
+            Without<DialogNameplateBorder>,
+            Without<DialogPanelBorder>,
+            Without<DialogPanelFill>,
+        ),
+    >,
+    mut prompt_text: Query<
+        &mut Transform,
+        (
+            With<DialogPromptText>,
+            Without<DialogPortrait>,
+            Without<DialogSpeakerText>,
+            Without<DialogLineText>,
+            Without<DialogPanelBorder>,
+            Without<DialogPanelFill>,
+            Without<DialogNameplateBorder>,
+            Without<DialogNameplateFill>,
         ),
     >,
 ) {
@@ -573,14 +739,48 @@ pub fn reposition_dialog_on_resize(
     }
     let layout = dialog_layout(window_half_extent(&windows));
     if let Ok(mut transform) = portraits.single_mut() {
-        transform.translation.x = layout.portrait_x;
+        transform.translation.x = layout.portrait_center.x;
+        transform.translation.y = layout.portrait_center.y;
     }
+    // The nameplate's width depends on the speaker name's length, not the
+    // window size, so only the shared name row's Y (from `layout`) and each
+    // entity's centered X (from its own current width) need updating here.
+    let name_center_y = layout.name_top_y - DIALOG_NAMEPLATE_HEIGHT / 2.0;
     if let Ok(mut transform) = speaker_text.single_mut() {
-        transform.translation.x = layout.text_x;
+        transform.translation.x = layout.name_anchor_x;
+        transform.translation.y = name_center_y;
     }
     if let Ok((mut transform, mut bounds)) = line_text.single_mut() {
         transform.translation.x = layout.text_x;
+        transform.translation.y = layout.text_top_y;
         *bounds = TextBounds::new_horizontal(layout.text_wrap_width);
+    }
+    if let Ok((mut transform, mut sprite)) = panel_border.single_mut() {
+        transform.translation.x = layout.panel_center.x;
+        transform.translation.y = layout.panel_center.y;
+        sprite.custom_size = Some(layout.panel_size + Vec2::splat(2.0 * DIALOG_BORDER_WIDTH));
+    }
+    if let Ok((mut transform, mut sprite)) = panel_fill.single_mut() {
+        transform.translation.x = layout.panel_center.x;
+        transform.translation.y = layout.panel_center.y;
+        sprite.custom_size = Some(layout.panel_size);
+    }
+    if let Ok((mut transform, sprite)) = nameplate_fill.single_mut() {
+        let width = sprite.custom_size.map_or(0.0, |size| size.x);
+        transform.translation.x = layout.name_anchor_x + width / 2.0;
+        transform.translation.y = name_center_y;
+    }
+    if let Ok((mut transform, sprite)) = nameplate_border.single_mut() {
+        // The border's stored width includes the border padding added at
+        // spawn time, so undo it to recover the same logical width the fill
+        // sprite uses, keeping both sprites centered on the same point.
+        let width = sprite.custom_size.map_or(0.0, |size| size.x) - 2.0 * DIALOG_BORDER_WIDTH;
+        transform.translation.x = layout.name_anchor_x + width / 2.0;
+        transform.translation.y = name_center_y;
+    }
+    if let Ok(mut transform) = prompt_text.single_mut() {
+        transform.translation.x = layout.prompt_pos.x;
+        transform.translation.y = layout.prompt_pos.y;
     }
 }
 
@@ -590,14 +790,36 @@ pub fn reposition_dialog_on_resize(
 /// aim at.
 #[allow(clippy::needless_pass_by_value)] // Bevy systems require Res<T> by value, not &Res<T>
 #[allow(clippy::too_many_arguments)] // Bevy systems take one param per resource/query, not a struct
+#[allow(clippy::type_complexity)] // disjoint marker-filtered queries, same idiom as reposition_dialog_on_resize
 pub fn handle_dialog_click(
     mut commands: Commands,
     mouse: Res<ButtonInput<MouseButton>>,
     mut pending: ResMut<PendingDialog>,
     mut next_state: ResMut<NextState<AppState>>,
     mut portraits: Query<&mut Sprite, With<DialogPortrait>>,
-    mut speaker_text: Query<&mut Text2d, (With<DialogSpeakerText>, Without<DialogLineText>)>,
+    mut speaker_text: Query<
+        (&mut Text2d, &Transform),
+        (With<DialogSpeakerText>, Without<DialogLineText>),
+    >,
     mut line_text: Query<&mut Text2d, (With<DialogLineText>, Without<DialogSpeakerText>)>,
+    mut nameplate_border: Query<
+        (&mut Transform, &mut Sprite),
+        (
+            With<DialogNameplateBorder>,
+            Without<DialogNameplateFill>,
+            Without<DialogPortrait>,
+            Without<DialogSpeakerText>,
+        ),
+    >,
+    mut nameplate_fill: Query<
+        (&mut Transform, &mut Sprite),
+        (
+            With<DialogNameplateFill>,
+            Without<DialogNameplateBorder>,
+            Without<DialogPortrait>,
+            Without<DialogSpeakerText>,
+        ),
+    >,
 ) {
     if !mouse.just_pressed(MouseButton::Left) {
         return;
@@ -618,8 +840,22 @@ pub fn handle_dialog_click(
     if let Ok(mut sprite) = portraits.single_mut() {
         sprite.color = portrait_color(line.portrait_color);
     }
-    if let Ok(mut text) = speaker_text.single_mut() {
+    if let Ok((mut text, transform)) = speaker_text.single_mut() {
         *text = Text2d::new(line.speaker);
+        // `transform.translation.x` is the nameplate row's left anchor
+        // (unaffected by a speaker change, only by a window resize), so only
+        // the center X shifts here, matching each nameplate's new width; the
+        // row's Y is untouched since the nameplate's height never changes.
+        let name_size = nameplate_size(line.speaker);
+        let center_x = transform.translation.x + name_size.x / 2.0;
+        if let Ok((mut nameplate_transform, mut nameplate_sprite)) = nameplate_border.single_mut() {
+            nameplate_transform.translation.x = center_x;
+            nameplate_sprite.custom_size = Some(name_size + Vec2::splat(2.0 * DIALOG_BORDER_WIDTH));
+        }
+        if let Ok((mut nameplate_transform, mut nameplate_sprite)) = nameplate_fill.single_mut() {
+            nameplate_transform.translation.x = center_x;
+            nameplate_sprite.custom_size = Some(name_size);
+        }
     }
     if let Ok(mut text) = line_text.single_mut() {
         *text = Text2d::new(line.text);

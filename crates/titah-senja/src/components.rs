@@ -111,6 +111,31 @@ pub struct DialogSpeakerText;
 #[derive(Component)]
 pub struct DialogLineText;
 
+/// Marker on the dialog panel's border sprite (the larger of the two quads
+/// behind the portrait/text content — see `screens::spawn_dialog_screen`).
+#[derive(Component)]
+pub struct DialogPanelBorder;
+
+/// Marker on the dialog panel's fill sprite (drawn on top of
+/// `DialogPanelBorder`, inset by the border width).
+#[derive(Component)]
+pub struct DialogPanelFill;
+
+/// Marker on the speaker nameplate's border sprite, behind `DialogSpeakerText`.
+#[derive(Component)]
+pub struct DialogNameplateBorder;
+
+/// Marker on the speaker nameplate's fill sprite, inset inside
+/// `DialogNameplateBorder`.
+#[derive(Component)]
+pub struct DialogNameplateFill;
+
+/// Marker on the dialog screen's "(klik untuk lanjut)" prompt text, so
+/// `screens::reposition_dialog_on_resize` can keep it anchored inside the
+/// panel as the window resizes.
+#[derive(Component)]
+pub struct DialogPromptText;
+
 /// The actual on-screen size a level-select card or victory/defeat button
 /// was spawned at, since both scale down from `screens::BUTTON_SIZE` to fit
 /// small windows — `screens::rect_contains` hit-tests against this instead
