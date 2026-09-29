@@ -55,8 +55,7 @@ impl LevelDefinition {
 /// Babak I's 3 levels, in play order (index 0 = level 1). Level geometry
 /// and wave composition/timing are placeholder, tunable data (same posture
 /// as #32/#36's placeholder economy values), not final balance. Level 3's
-/// last wave stands in for the mini-boss wave #40 adds later — per #38, it
-/// is treated as just another wave until then.
+/// last wave is the Komandan Bayangan mini-boss (#41), Babak I's climax.
 #[must_use]
 pub fn babak_1_levels() -> [LevelDefinition; BABAK_I_LEVEL_COUNT] {
     [level_1(), level_2(), level_3()]
@@ -206,8 +205,8 @@ fn level_2() -> LevelDefinition {
     }
 }
 
-/// A longer zigzag path and 5 waves, the last standing in for the mini-boss
-/// wave #40 will add — Babak I's closing level.
+/// A longer zigzag path and 5 waves — Babak I's closing level, ending in
+/// the Komandan Bayangan mini-boss wave.
 fn level_3() -> LevelDefinition {
     let mut path = Vec::new();
     for x in 0..=3 {
@@ -289,14 +288,14 @@ fn level_3() -> LevelDefinition {
                     },
                 ],
             },
-            // Stand-in for #40's mini-boss wave: an ordinary wave for now,
-            // per #38's scope, but the level's last one, mirroring where the
-            // mini-boss encounter will eventually sit.
+            // Komandan Bayangan mini-boss (#41): the chapter's climax,
+            // distinct from the regular waves above by a single high-HP,
+            // high-gate-damage enemy rather than a swarm.
             Wave {
                 countdown: 12.0,
                 entries: vec![WaveEntry {
-                    kind: EnemyKind::PerampokBayangan,
-                    count: 8,
+                    kind: EnemyKind::KomandanBayangan,
+                    count: 1,
                     spawn_interval: 0.8,
                 }],
             },
@@ -363,9 +362,11 @@ mod tests {
     }
 
     #[test]
-    fn level_3_has_a_final_wave_standing_in_for_the_mini_boss() {
+    fn level_3_final_wave_is_the_komandan_bayangan_mini_boss() {
         let state = level_3().build();
         assert_eq!(state.waves.len(), 5);
-        assert!(!state.waves.last().unwrap().entries.is_empty());
+        let final_wave = state.waves.last().unwrap();
+        assert_eq!(final_wave.entries.len(), 1);
+        assert_eq!(final_wave.entries[0].kind, EnemyKind::KomandanBayangan);
     }
 }

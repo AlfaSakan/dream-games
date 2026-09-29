@@ -170,6 +170,13 @@ pub enum EnemyKind {
     /// Ordinary neighboring-kingdom human soldier (`CONTEXT.md`'s Prajurit
     /// Rival).
     PrajuritRival,
+    /// Babak I's mini-boss (issue #41): a heavily-armored Pasukan Bayangan
+    /// commander closing out level 3's final wave. Mechanically distinct
+    /// from the three regular archetypes above by stats alone (much higher
+    /// HP and gate damage, slower approach) rather than new behavior, per
+    /// the issue's own preference for a wave-data entry over new engine
+    /// code.
+    KomandanBayangan,
 }
 
 impl EnemyKind {
@@ -184,6 +191,7 @@ impl EnemyKind {
             Self::PerampokBayangan => 30,
             Self::PemanahBayangan => 15,
             Self::PrajuritRival => 20,
+            Self::KomandanBayangan => 120,
         }
     }
 
@@ -198,6 +206,7 @@ impl EnemyKind {
             Self::PerampokBayangan => 1.0,
             Self::PemanahBayangan => 1.5,
             Self::PrajuritRival => 1.2,
+            Self::KomandanBayangan => 0.7,
         }
     }
 
@@ -210,6 +219,7 @@ impl EnemyKind {
             Self::PerampokBayangan => 3,
             Self::PemanahBayangan => 1,
             Self::PrajuritRival => 2,
+            Self::KomandanBayangan => 10,
         }
     }
 
@@ -221,6 +231,7 @@ impl EnemyKind {
             Self::PerampokBayangan => 8,
             Self::PemanahBayangan => 4,
             Self::PrajuritRival => 5,
+            Self::KomandanBayangan => 40,
         }
     }
 }
@@ -1490,6 +1501,58 @@ mod tests {
         assert_eq!(state.wave_phase, WavePhase::Finished);
         assert!(state.enemies.is_empty());
         assert_eq!(state.outcome(), LevelOutcome::Defeat);
+    }
+
+    #[test]
+    fn komandan_bayangan_is_a_tougher_costlier_leak_than_a_regular_enemy() {
+        // Mini-boss (#41) stats must be mechanically distinct from every
+        // regular Babak I archetype: much higher HP (harder to kill by the
+        // time it reaches the gate) and much higher gate damage (costlier
+        // to let through), not just a relabeled regular enemy.
+        for regular in [
+            EnemyKind::PerampokBayangan,
+            EnemyKind::PemanahBayangan,
+            EnemyKind::PrajuritRival,
+        ] {
+            assert!(EnemyKind::KomandanBayangan.max_hp() > regular.max_hp());
+            assert!(EnemyKind::KomandanBayangan.gate_damage() > regular.gate_damage());
+        }
+    }
+
+    #[test]
+    fn a_leaked_komandan_bayangan_costs_far_more_nyawa_rakyat_than_a_leaked_regular_enemy() {
+        // Distinguishes the mini-boss's *resolution* (its effect on state
+        // once it reaches the gate) from a regular enemy's, per #41's
+        // acceptance criteria.
+        let mut boss_state = minimal_state();
+        let boss_last_index = boss_state.path.len() - 1;
+        boss_state.enemies.push(EnemyUnit {
+            kind: EnemyKind::KomandanBayangan,
+            hp: EnemyKind::KomandanBayangan.max_hp(),
+            position: boss_state.path[boss_last_index],
+            path_index: boss_last_index,
+            progress: 0.0,
+        });
+        let boss_nyawa_before = boss_state.nyawa_rakyat;
+        boss_state.advance_tick(2.0);
+
+        let mut regular_state = minimal_state();
+        let regular_last_index = regular_state.path.len() - 1;
+        regular_state.enemies.push(EnemyUnit {
+            kind: EnemyKind::PerampokBayangan,
+            hp: EnemyKind::PerampokBayangan.max_hp(),
+            position: regular_state.path[regular_last_index],
+            path_index: regular_last_index,
+            progress: 0.0,
+        });
+        let regular_nyawa_before = regular_state.nyawa_rakyat;
+        regular_state.advance_tick(2.0);
+
+        assert!(boss_state.enemies.is_empty());
+        assert!(regular_state.enemies.is_empty());
+        let boss_loss = boss_nyawa_before - boss_state.nyawa_rakyat;
+        let regular_loss = regular_nyawa_before - regular_state.nyawa_rakyat;
+        assert!(boss_loss > regular_loss);
     }
 
     #[test]
