@@ -17,6 +17,13 @@ pub struct LevelDefinition {
     pub grid_width: i32,
     pub grid_height: i32,
     pub path: Vec<GridPosition>,
+    /// Where Wira starts the level: authored per level like `path` itself,
+    /// not derived from it. Kept adjacent to the gate (`path.last()`) so the
+    /// hero opens on the thing he's defending, and off `path` because
+    /// `GameState::move_wira` rejects path cells outright
+    /// (`WiraMoveError::CellOnPath`) — a Wira spawned on the path could
+    /// never be moved back onto it.
+    pub wira_spawn: GridPosition,
     pub waves: Vec<Wave>,
     pub starting_emas: u32,
     pub starting_nyawa_rakyat: u32,
@@ -24,8 +31,9 @@ pub struct LevelDefinition {
 
 impl LevelDefinition {
     /// Builds a fresh, unplayed [`GameState`] from this level's data: no
-    /// towers or enemies yet, Wira at the path's spawn cell, the first wave
-    /// counting down (or `Finished` immediately if the level has no waves).
+    /// towers or enemies yet, Wira on this level's [`LevelDefinition::wira_spawn`],
+    /// the first wave counting down (or `Finished` immediately if the level
+    /// has no waves).
     #[must_use]
     pub fn build(&self) -> GameState {
         let wave_timer = self.waves.first().map_or(0.0, |wave| wave.countdown);
@@ -40,8 +48,9 @@ impl LevelDefinition {
             path: self.path.clone(),
             towers: Vec::new(),
             enemies: Vec::new(),
+            next_enemy_id: 0,
             wira: WiraState {
-                position: self.path[0],
+                position: self.wira_spawn,
                 skill_cooldown: 0,
             },
             wira_attack_targets: Vec::new(),
@@ -85,6 +94,8 @@ fn level_1() -> LevelDefinition {
         grid_width: 12,
         grid_height: 8,
         path,
+        // One cell left of the gate at (7,7): off the path, inside the grid.
+        wira_spawn: GridPosition { x: 6, y: 7 },
         waves: vec![
             Wave {
                 countdown: 5.0,
@@ -148,6 +159,8 @@ fn level_2() -> LevelDefinition {
         grid_width: 12,
         grid_height: 8,
         path,
+        // One cell left of the gate at (9,7): off the path, inside the grid.
+        wira_spawn: GridPosition { x: 8, y: 7 },
         waves: vec![
             Wave {
                 countdown: 5.0,
@@ -237,6 +250,9 @@ fn level_3() -> LevelDefinition {
         grid_width: 12,
         grid_height: 8,
         path,
+        // The gate at (11,1) sits on the right edge, so the free neighbour
+        // is below it rather than beside it: off the path, inside the grid.
+        wira_spawn: GridPosition { x: 11, y: 2 },
         waves: vec![
             Wave {
                 countdown: 5.0,
@@ -332,13 +348,38 @@ mod tests {
     }
 
     #[test]
-    fn every_level_starts_wira_at_the_path_spawn_with_no_towers_or_enemies() {
+    fn every_level_starts_wira_near_the_gate_with_no_towers_or_enemies() {
         for level in babak_1_levels() {
             let state = level.build();
-            assert_eq!(state.wira.position, state.path[0]);
+            assert_eq!(state.wira.position, level.wira_spawn);
             assert_eq!(state.wira.skill_cooldown, 0);
             assert!(state.towers.is_empty());
             assert!(state.enemies.is_empty());
+        }
+    }
+
+    /// The three constraints `wira_spawn` is authored under (see its doc
+    /// comment): on the grid, off the enemy path, and adjacent to the gate.
+    /// Hand-authored coordinates, so nothing but a test keeps a future level
+    /// edit from quietly violating them.
+    #[test]
+    fn every_level_spawns_wira_on_a_free_cell_adjacent_to_the_gate() {
+        for level in babak_1_levels() {
+            let spawn = level.wira_spawn;
+            assert!(
+                spawn.x >= 0
+                    && spawn.y >= 0
+                    && spawn.x < level.grid_width
+                    && spawn.y < level.grid_height,
+                "wira_spawn {spawn:?} is off the grid"
+            );
+            assert!(
+                !level.path.contains(&spawn),
+                "wira_spawn {spawn:?} sits on the enemy path"
+            );
+            let gate = *level.path.last().expect("every level has a gate cell");
+            let chebyshev = (spawn.x - gate.x).abs().max((spawn.y - gate.y).abs());
+            assert_eq!(chebyshev, 1, "wira_spawn {spawn:?} is not beside {gate:?}");
         }
     }
 

@@ -3,15 +3,16 @@ use bevy::text::TextBounds;
 use bevy::window::WindowResized;
 
 use crate::components::{
-    BuildingInfoPanel, BuildingSelectionPanel, EnemySprite, GateTile, HoveredBuildOption, Level,
-    NyawaRakyatBar, NyawaRakyatBarFill, Projectile, ResourceHud, TowerRangeIndicator, TowerSprite,
-    WiraSprite,
+    BuildingInfoPanel, BuildingSelectionPanel, EnemyHpBar, EnemyId, EnemySprite, GateTile,
+    HoveredBuildOption, Level, NyawaRakyatBar, NyawaRakyatBarFill, Projectile, ResourceHud,
+    TowerRangeIndicator, TowerSprite, WiraSprite,
 };
 use crate::game::{TowerKind, tower_stats};
 use crate::render::{
-    bar_fill_size, cell_to_world, gate_color, hud_layout, hud_text, nyawa_bar_layout, nyawa_ratio,
-    spawn_enemy_sprite, spawn_projectile, spawn_tower_range_indicator, spawn_tower_sprite,
-    tower_color, wira_color, window_half_extent,
+    PROJECTILE_ARRIVAL_EPSILON, PROJECTILE_SPEED, bar_fill_size, cell_to_world,
+    enemy_world_position, gate_color, hud_layout, hud_text, nyawa_bar_layout, nyawa_ratio,
+    spawn_enemy_hp_bar, spawn_enemy_sprite, spawn_projectile, spawn_tower_range_indicator,
+    spawn_tower_sprite, tower_color, window_half_extent, wira_color,
 };
 
 /// Keeps the Emas/Nyawa Rakyat HUD text in sync with `GameState`.
@@ -122,32 +123,47 @@ pub fn sync_towers(
     }
 }
 
-/// Redraws enemy sprites whenever `GameState` changes. Reuses
-/// `sync_towers`'s despawn-everything-and-respawn pattern: `advance_tick`
-/// is driven at the fixed `TICK_DURATION_SECS` (0.5s) rate rather than
-/// every render frame, so this runs at most twice a second (plus on player
-/// actions) — the same order of magnitude `sync_towers` already accepts,
-/// not a per-frame cost.
+/// Redraws enemy art whenever `GameState` changes. Deliberately *not*
+/// `sync_towers`'s despawn-everything-and-respawn pattern for the enemy
+/// quads: `Projectile` holds the `Entity` of the enemy it chases
+/// (`update_projectiles`), so an enemy's entity has to survive for as long
+/// as the enemy does. Instead the quads are diffed by `EnemyId` — moved in
+/// place while their id is still in `GameState.enemies`, spawned when a new
+/// id appears, despawned when one is gone. The HP bars have no such
+/// constraint and their width/color change every tick anyway, so they keep
+/// the cheaper rebuild-everything idiom.
 #[allow(clippy::needless_pass_by_value)] // Bevy systems require Res<T> by value, not &Res<T>
 pub fn sync_enemies(
     mut commands: Commands,
     level: Res<Level>,
-    existing: Query<Entity, With<EnemySprite>>,
+    mut existing: Query<(Entity, &EnemyId, &mut Transform), With<EnemySprite>>,
+    bars: Query<Entity, With<EnemyHpBar>>,
 ) {
     if !level.is_changed() {
         return;
     }
-    for entity in &existing {
+    let state = &level.state;
+    let state_size = (state.grid_width, state.grid_height);
+
+    for entity in &bars {
         commands.entity(entity).despawn();
     }
-    let state = &level.state;
+
+    let mut already_drawn: Vec<u32> = Vec::with_capacity(state.enemies.len());
+    for (entity, id, mut transform) in &mut existing {
+        if let Some(enemy) = state.enemies.iter().find(|enemy| enemy.id == id.0) {
+            transform.translation = enemy_world_position(enemy, &state.path, state_size);
+            already_drawn.push(id.0);
+        } else {
+            commands.entity(entity).despawn();
+        }
+    }
+
     for enemy in &state.enemies {
-        spawn_enemy_sprite(
-            &mut commands,
-            enemy,
-            &state.path,
-            (state.grid_width, state.grid_height),
-        );
+        if !already_drawn.contains(&enemy.id) {
+            spawn_enemy_sprite(&mut commands, enemy, &state.path, state_size);
+        }
+        spawn_enemy_hp_bar(&mut commands, enemy, &state.path, state_size);
     }
 }
 
@@ -228,40 +244,97 @@ pub fn sync_tower_range_indicator(
 /// visual `update_projectiles` retires on its own, not a persistent set
 /// rebuilt from `Level`.
 #[allow(clippy::needless_pass_by_value)] // Bevy systems require Res<T> by value, not &Res<T>
-pub fn spawn_attack_projectiles(mut commands: Commands, level: Res<Level>) {
+pub fn spawn_attack_projectiles(
+    mut commands: Commands,
+    level: Res<Level>,
+    enemies: Query<(Entity, &EnemyId, &Transform)>,
+) {
     let state = &level.state;
-    for &(tower_cell, target_cell) in &state.tower_attack_targets {
+    // The enemy an attack target id names, as the `Entity` its projectile
+    // homes toward plus where it is right now (the projectile's fallback
+    // once that entity is gone). A miss means the enemy left the world
+    // between the tick and this frame — nothing left to fly at, so no
+    // projectile, matching the old behavior of not drawing an unhit target.
+    let live_enemy = |id: u32| {
+        enemies
+            .iter()
+            .find(|(_, enemy_id, _)| enemy_id.0 == id)
+            .map(|(entity, _, transform)| (entity, transform.translation))
+    };
+
+    for &(tower_cell, enemy_id) in &state.tower_attack_targets {
         let Some(tower) = state.tower_at(tower_cell) else {
             continue;
         };
+        let Some((target, position)) = live_enemy(enemy_id) else {
+            continue;
+        };
         let origin = cell_to_world(tower_cell, state.grid_width, state.grid_height);
-        let target = cell_to_world(target_cell, state.grid_width, state.grid_height);
-        spawn_projectile(&mut commands, origin, target, tower_color(tower.kind));
+        spawn_projectile(
+            &mut commands,
+            origin,
+            position,
+            Some(target),
+            tower_color(tower.kind),
+        );
     }
 
     let wira_origin = cell_to_world(state.wira.position, state.grid_width, state.grid_height);
-    for &target_cell in &state.wira_attack_targets {
-        let target = cell_to_world(target_cell, state.grid_width, state.grid_height);
-        spawn_projectile(&mut commands, wira_origin, target, wira_color());
+    for &enemy_id in &state.wira_attack_targets {
+        let Some((target, position)) = live_enemy(enemy_id) else {
+            continue;
+        };
+        spawn_projectile(
+            &mut commands,
+            wira_origin,
+            position,
+            Some(target),
+            wira_color(),
+        );
     }
 }
 
-/// Advances every in-flight projectile toward its target and despawns it on
-/// arrival — pure visual animation, decoupled from the `FixedUpdate` tick
-/// rate that spawned it (`spawn_attack_projectiles`), so projectiles glide
-/// smoothly at whatever frame rate the window renders at.
+/// Steers every in-flight projectile toward its target's *live* position at
+/// `PROJECTILE_SPEED` and despawns it on arrival — pure visual animation,
+/// decoupled from the `FixedUpdate` tick rate that spawned it
+/// (`spawn_attack_projectiles`), so projectiles glide smoothly at whatever
+/// frame rate the window renders at. Re-reading the target's `Transform`
+/// every frame (rather than lerping toward where it stood when the shot was
+/// fired) is what makes a shot visibly curve after an enemy that keeps
+/// walking; once the target is gone the shot finishes its arc toward where
+/// it last saw it.
+///
+/// `Without<Projectile>` on the target lookup is what lets Bevy prove the
+/// two `Transform` accesses (one mutable, one shared) are disjoint.
 #[allow(clippy::needless_pass_by_value)] // Bevy systems require Res<T> by value, not &Res<T>
 pub fn update_projectiles(
     mut commands: Commands,
     time: Res<Time>,
-    mut query: Query<(Entity, &mut Projectile, &mut Transform)>,
+    mut projectiles: Query<(Entity, &mut Projectile, &mut Transform)>,
+    enemies: Query<&Transform, (With<EnemyId>, Without<Projectile>)>,
 ) {
-    for (entity, mut projectile, mut transform) in &mut query {
-        projectile.elapsed += time.delta_secs();
-        let t = (projectile.elapsed / projectile.duration).clamp(0.0, 1.0);
-        transform.translation = projectile.origin.lerp(projectile.target, t);
-        if t >= 1.0 {
-            commands.entity(entity).despawn();
+    let dt = time.delta_secs();
+    let step = PROJECTILE_SPEED * dt;
+    for (entity, mut projectile, mut transform) in &mut projectiles {
+        projectile.elapsed += dt;
+        match projectile.target_enemy.map(|target| enemies.get(target)) {
+            Some(Ok(target)) => projectile.last_known_target = target.translation,
+            // The enemy died or reached the gate: stop looking it up and
+            // coast to where it was last seen.
+            Some(Err(_)) => projectile.target_enemy = None,
+            None => {}
         }
+        // Chase in the XY plane only — the projectile keeps its own draw
+        // order rather than sinking to the enemy layer as it closes in.
+        let to_target =
+            projectile.last_known_target.with_z(transform.translation.z) - transform.translation;
+        let distance = to_target.length();
+        if distance <= step.max(PROJECTILE_ARRIVAL_EPSILON)
+            || projectile.elapsed >= projectile.max_lifetime
+        {
+            commands.entity(entity).despawn();
+            continue;
+        }
+        transform.translation += to_target / distance * step;
     }
 }

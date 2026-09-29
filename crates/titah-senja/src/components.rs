@@ -48,10 +48,28 @@ pub struct ResourceHud;
 #[derive(Component)]
 pub struct TowerSprite;
 
-/// Marker on a sprite standing in for a live enemy, so `sync_enemies` can
-/// rebuild the whole set whenever `GameState.enemies` changes.
+/// Marker on the quad standing in for a live enemy — one entity per
+/// `GameState.enemies` entry, kept alive across ticks by `sync_enemies`'s
+/// id-keyed diff (its HP bar is [`EnemyHpBar`] instead, which is still
+/// rebuilt wholesale).
 #[derive(Component)]
 pub struct EnemySprite;
+
+/// The [`game::EnemyUnit::id`] an [`EnemySprite`] stands for. What makes an
+/// enemy's `Entity` addressable across ticks: `sync::sync_enemies` matches
+/// it against `GameState.enemies` to decide move/spawn/despawn, and
+/// `sync::spawn_attack_projectiles` resolves an attack's target id to the
+/// `Entity` its projectile then homes toward.
+#[derive(Component)]
+pub struct EnemyId(pub u32);
+
+/// Marker on the two quads making up an enemy's floating HP bar. Separate
+/// from [`EnemySprite`] because the bar's width and color track HP, which
+/// changes every tick: it keeps `sync_towers`'s
+/// despawn-everything-and-respawn idiom while the enemy quad it hangs over
+/// is diffed in place.
+#[derive(Component)]
+pub struct EnemyHpBar;
 
 /// Marker on the gate cell's sprite — the last cell of `GameState.path`,
 /// the one enemies reach to cost Nyawa Rakyat. Carried *instead of*
@@ -246,19 +264,30 @@ pub struct HoveredBuildOption(pub Option<TowerKind>);
 #[derive(Component)]
 pub struct TowerRangeIndicator;
 
-/// A short-lived cosmetic projectile flying from the firing tower's world
-/// position to the target enemy's, spawned by `sync::spawn_attack_projectiles`
-/// once per (tower, enemy) pair already in range that tick — purely visual,
-/// since `GameState::resolve_tower_damage` already applied the damage
-/// instantly; this never touches `Level`. `sync::update_projectiles` lerps
-/// `Transform` from `origin` to `target` over `duration` seconds and
-/// despawns it on arrival.
+/// A short-lived cosmetic projectile homing toward the enemy it was fired
+/// at, spawned by `sync::spawn_attack_projectiles` once per (tower, enemy)
+/// pair already in range that tick — purely visual, since
+/// `GameState::resolve_tower_damage` already applied the damage instantly;
+/// this never touches `Level`. `sync::update_projectiles` steers it toward
+/// the target's *live* position every frame rather than a position snapped
+/// at spawn, so a projectile visibly follows an enemy that keeps walking
+/// while it's in flight.
 #[derive(Component)]
 pub struct Projectile {
-    pub origin: Vec3,
-    pub target: Vec3,
+    /// The enemy this projectile chases, or `None` once it was never
+    /// resolvable. Despawned enemies (killed, or through the gate) make the
+    /// lookup miss, at which point `last_known_target` takes over.
+    pub target_enemy: Option<Entity>,
+    /// Where `target_enemy` was the last frame it still existed — the
+    /// position the projectile finishes its arc toward once the enemy is
+    /// gone, so a kill doesn't leave the shot hanging in mid-air.
+    pub last_known_target: Vec3,
+    /// Seconds in flight, checked against `max_lifetime`.
     pub elapsed: f32,
-    pub duration: f32,
+    /// Hard despawn deadline. Arrival normally retires a projectile long
+    /// before this; it only catches the pathological case of a target that
+    /// somehow never converges.
+    pub max_lifetime: f32,
 }
 
 /// Marker on a projectile's sprite, so `sync::update_projectiles` can query

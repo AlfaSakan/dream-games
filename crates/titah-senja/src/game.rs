@@ -328,6 +328,14 @@ impl EnemyKind {
 /// render layer; no combat or gate logic consults it.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct EnemyUnit {
+    /// Stable identity for this enemy, unique within its [`GameState`] and
+    /// never reused (see [`GameState::next_enemy_id`]). `enemies` is a
+    /// `Vec` mutated by `retain`, so neither index nor `position` survives a
+    /// tick — the Bevy layer needs this to keep one `Entity` per logical
+    /// enemy across ticks (`sync::sync_enemies`) and to let a projectile
+    /// home toward the enemy it was actually fired at
+    /// (`sync::update_projectiles`).
+    pub id: u32,
     pub kind: EnemyKind,
     pub hp: i32,
     /// The path cell this enemy last fully reached.
@@ -361,8 +369,9 @@ pub struct PoisonStatus {
 pub const POISON_DURATION_TICKS: u32 = 4;
 
 impl EnemyUnit {
-    fn spawn(kind: EnemyKind, path: &[GridPosition]) -> Self {
+    fn spawn(id: u32, kind: EnemyKind, path: &[GridPosition]) -> Self {
         Self {
+            id,
             kind,
             hp: kind.max_hp(),
             position: path[0],
@@ -487,21 +496,28 @@ pub struct GameState {
     pub path: Vec<GridPosition>,
     pub towers: Vec<PlacedTower>,
     pub enemies: Vec<EnemyUnit>,
+    /// The [`EnemyUnit::id`] the next spawned enemy gets. Monotonic and
+    /// never rewound, so an id is never reused within a level — a projectile
+    /// still chasing a dead enemy's id can't be silently re-pointed at a
+    /// fresh one.
+    pub next_enemy_id: u32,
     pub wira: WiraState,
-    /// Enemy positions Wira's automatic attack hit on the most recent
+    /// [`EnemyUnit::id`]s Wira's automatic attack hit on the most recent
     /// `advance_tick` call (see [`GameState::resolve_wira_attack`]), empty
     /// otherwise. Purely a hand-off to the Bevy layer for
     /// `sync::spawn_attack_projectiles`'s visual feedback — nothing in
-    /// `GameState` itself reads it back.
-    pub wira_attack_targets: Vec<GridPosition>,
-    /// `(tower position, enemy position)` pairs each tower actually damaged
-    /// on the most recent `advance_tick` call (see
+    /// `GameState` itself reads it back. Ids rather than positions because
+    /// the projectile chases the enemy as it keeps moving, so the cell it
+    /// stood in when the hit landed is already stale by the next frame.
+    pub wira_attack_targets: Vec<u32>,
+    /// `(tower position, enemy id)` pairs each tower actually damaged on the
+    /// most recent `advance_tick` call (see
     /// [`GameState::resolve_tower_damage`]), empty otherwise. Same purpose
     /// as [`GameState::wira_attack_targets`]: a hand-off to
     /// `sync::spawn_attack_projectiles` so it draws exactly the hit that
     /// happened (single-target, since `resolve_tower_damage`) instead of
     /// re-deriving "every enemy in range" itself.
-    pub tower_attack_targets: Vec<(GridPosition, GridPosition)>,
+    pub tower_attack_targets: Vec<(GridPosition, u32)>,
     /// Level-authored wave sequence (ADR-0004-style: level data, not
     /// hardcoded logic). Empty means no waves at all.
     pub waves: Vec<Wave>,
@@ -727,7 +743,7 @@ impl GameState {
         for enemy in &mut self.enemies {
             if chebyshev_distance(self.wira.position, enemy.position) <= range {
                 enemy.hp -= damage;
-                self.wira_attack_targets.push(enemy.position);
+                self.wira_attack_targets.push(enemy.id);
             }
         }
         if !self.wira_attack_targets.is_empty() {
@@ -785,8 +801,10 @@ impl GameState {
             return;
         };
 
+        let id = self.next_enemy_id;
+        self.next_enemy_id += 1;
         self.enemies
-            .push(EnemyUnit::spawn(wave_entry.kind, &self.path));
+            .push(EnemyUnit::spawn(id, wave_entry.kind, &self.path));
         let spawned = spawned + 1;
         if spawned >= wave_entry.count {
             let next_entry = entry + 1;
@@ -869,8 +887,7 @@ impl GameState {
                         remaining_ticks: POISON_DURATION_TICKS,
                     });
                 }
-                self.tower_attack_targets
-                    .push((tower.position, enemy.position));
+                self.tower_attack_targets.push((tower.position, enemy.id));
             }
         }
     }
@@ -953,6 +970,7 @@ mod tests {
             ],
             towers: Vec::new(),
             enemies: Vec::new(),
+            next_enemy_id: 0,
             wira: WiraState {
                 position: GridPosition { x: 0, y: 1 },
                 skill_cooldown: 0,
@@ -1368,6 +1386,7 @@ mod tests {
             .place_tower(GridPosition { x: 1, y: 0 }, TowerKind::MenaraTombak)
             .expect("placement on an open cell should succeed");
         state.enemies.push(EnemyUnit {
+            id: 1,
             kind: EnemyKind::PrajuritRival,
             hp: 20,
             position: GridPosition { x: 1, y: 1 },
@@ -1393,6 +1412,7 @@ mod tests {
             .place_tower(GridPosition { x: 0, y: 0 }, TowerKind::MenaraTombak)
             .expect("placement on an open cell should succeed");
         state.enemies.push(EnemyUnit {
+            id: 1,
             kind: EnemyKind::PrajuritRival,
             hp: 20,
             position: GridPosition { x: 2, y: 1 },
@@ -1417,6 +1437,7 @@ mod tests {
             .place_tower(GridPosition { x: 0, y: 0 }, TowerKind::MenaraPemanah)
             .expect("placement on an open cell should succeed");
         state.enemies.push(EnemyUnit {
+            id: 1,
             kind: EnemyKind::PrajuritRival,
             hp: 10,
             position: GridPosition { x: 0, y: 1 },
@@ -1425,6 +1446,7 @@ mod tests {
             poison: None,
         });
         state.enemies.push(EnemyUnit {
+            id: 2,
             kind: EnemyKind::PrajuritRival,
             hp: 10,
             position: GridPosition { x: 2, y: 1 },
@@ -1445,7 +1467,7 @@ mod tests {
         // hit, not one entry per enemy in range.
         assert_eq!(
             state.tower_attack_targets,
-            vec![(GridPosition { x: 0, y: 0 }, GridPosition { x: 0, y: 1 })]
+            vec![(GridPosition { x: 0, y: 0 }, 1)]
         );
     }
 
@@ -1457,6 +1479,7 @@ mod tests {
             .place_tower(GridPosition { x: 1, y: 0 }, TowerKind::MenaraTombak)
             .expect("placement on an open cell should succeed");
         state.enemies.push(EnemyUnit {
+            id: 1,
             kind: EnemyKind::PrajuritRival,
             hp: 5,
             position: GridPosition { x: 1, y: 1 },
@@ -1487,6 +1510,7 @@ mod tests {
             .place_tower(GridPosition { x: 1, y: 0 }, TowerKind::MenaraSumpitan)
             .expect("placement on an open cell should succeed");
         state.enemies.push(EnemyUnit {
+            id: 1,
             kind: EnemyKind::PerampokBayangan,
             hp: 30,
             position: GridPosition { x: 1, y: 1 },
@@ -1519,6 +1543,7 @@ mod tests {
         // add unrelated damage — this test is only about poison ticking.
         state.wira.position = GridPosition { x: -10, y: -10 };
         state.enemies.push(EnemyUnit {
+            id: 1,
             kind: EnemyKind::PerampokBayangan,
             hp: 30,
             position: GridPosition { x: 1, y: 1 },
@@ -1561,6 +1586,7 @@ mod tests {
             .place_tower(GridPosition { x: 1, y: 0 }, TowerKind::MenaraSumpitan)
             .expect("placement on an open cell should succeed");
         state.enemies.push(EnemyUnit {
+            id: 1,
             kind: EnemyKind::KomandanBayangan,
             hp: 200,
             position: GridPosition { x: 1, y: 1 },
@@ -1595,6 +1621,7 @@ mod tests {
         // also contribute damage — this test is only about poison alone.
         state.wira.position = GridPosition { x: -10, y: -10 };
         state.enemies.push(EnemyUnit {
+            id: 1,
             kind: EnemyKind::PemanahBayangan,
             hp: 3,
             position: GridPosition { x: 1, y: 1 },
@@ -1621,6 +1648,7 @@ mod tests {
         let mut state = minimal_state();
         let last_index = state.path.len() - 1;
         state.enemies.push(EnemyUnit {
+            id: 1,
             kind: EnemyKind::PrajuritRival,
             hp: 20,
             position: state.path[last_index],
@@ -1644,6 +1672,7 @@ mod tests {
     fn enemy_moves_along_the_path_according_to_its_speed() {
         let mut state = minimal_state();
         state.enemies.push(EnemyUnit {
+            id: 1,
             kind: EnemyKind::PrajuritRival,
             hp: 20,
             position: state.path[0],
@@ -1664,6 +1693,7 @@ mod tests {
     fn enemy_moving_multiple_cells_in_one_tick_advances_path_index_correctly() {
         let mut state = minimal_state();
         state.enemies.push(EnemyUnit {
+            id: 1,
             kind: EnemyKind::PrajuritRival,
             hp: 20,
             position: state.path[0],
@@ -1794,6 +1824,34 @@ mod tests {
         assert_eq!(state.wave_phase, WavePhase::Finished);
     }
 
+    /// The Bevy layer keys one `Entity` per enemy off `EnemyUnit::id` and
+    /// holds it in an in-flight `Projectile`, so a reused id would silently
+    /// re-point a shot at a different enemy — ids must stay unique even
+    /// across deaths.
+    #[test]
+    fn spawned_enemies_get_unique_ids_that_are_never_reused_after_a_death() {
+        let mut state = state_with_one_wave();
+        state.wave_timer = 0.0;
+        state.wave_phase = WavePhase::Spawning {
+            entry: 0,
+            spawned: 0,
+        };
+
+        state.advance_tick(0.0);
+        state.advance_tick(1.0);
+        let first_ids: Vec<u32> = state.enemies.iter().map(|enemy| enemy.id).collect();
+        assert_eq!(first_ids, vec![0, 1]);
+
+        // Kill everything, then spawn again: the next id continues past the
+        // dead ones rather than restarting at the now-free 0.
+        for enemy in &mut state.enemies {
+            enemy.hp = 0;
+        }
+        state.advance_tick(1.0);
+        assert!(state.enemies.iter().all(|enemy| enemy.id >= 2));
+        assert_eq!(state.next_enemy_id, 3);
+    }
+
     #[test]
     #[allow(clippy::float_cmp)] // deterministic single-step arithmetic, not accumulated error
     fn start_next_wave_ends_the_countdown_early_and_awards_the_bonus() {
@@ -1856,6 +1914,7 @@ mod tests {
     fn outcome_is_in_progress_when_finished_but_enemies_still_on_the_path() {
         let mut state = minimal_state();
         state.enemies.push(EnemyUnit {
+            id: 1,
             kind: EnemyKind::PrajuritRival,
             hp: 20,
             position: state.path[0],
@@ -1905,6 +1964,7 @@ mod tests {
         let mut boss_state = minimal_state();
         let boss_last_index = boss_state.path.len() - 1;
         boss_state.enemies.push(EnemyUnit {
+            id: 1,
             kind: EnemyKind::KomandanBayangan,
             hp: EnemyKind::KomandanBayangan.max_hp(),
             position: boss_state.path[boss_last_index],
@@ -1918,6 +1978,7 @@ mod tests {
         let mut regular_state = minimal_state();
         let regular_last_index = regular_state.path.len() - 1;
         regular_state.enemies.push(EnemyUnit {
+            id: 1,
             kind: EnemyKind::PerampokBayangan,
             hp: EnemyKind::PerampokBayangan.max_hp(),
             position: regular_state.path[regular_last_index],
@@ -1939,6 +2000,7 @@ mod tests {
     fn wira_attacks_enemy_already_in_range_on_first_tick() {
         let mut state = minimal_state();
         state.enemies.push(EnemyUnit {
+            id: 1,
             kind: EnemyKind::PrajuritRival,
             hp: EnemyKind::PrajuritRival.max_hp(),
             position: state.wira.position,
@@ -1954,7 +2016,7 @@ mod tests {
             EnemyKind::PrajuritRival.max_hp() - i32::try_from(WIRA_ATTACK_DAMAGE).unwrap()
         );
         assert_eq!(state.wira.skill_cooldown, WIRA_ATTACK_COOLDOWN_TICKS);
-        assert_eq!(state.wira_attack_targets, vec![state.wira.position]);
+        assert_eq!(state.wira_attack_targets, vec![1]);
     }
 
     #[test]
@@ -1965,6 +2027,7 @@ mod tests {
             y: state.wira.position.y,
         };
         state.enemies.push(EnemyUnit {
+            id: 1,
             kind: EnemyKind::PrajuritRival,
             hp: EnemyKind::PrajuritRival.max_hp(),
             position: far_position,
@@ -1988,6 +2051,7 @@ mod tests {
             y: state.wira.position.y,
         };
         state.enemies.push(EnemyUnit {
+            id: 1,
             kind: EnemyKind::PrajuritRival,
             hp: EnemyKind::PrajuritRival.max_hp(),
             position: boundary_position,
@@ -2012,8 +2076,9 @@ mod tests {
             x: state.wira.position.x + i32::try_from(WIRA_ATTACK_RANGE).unwrap() + 1,
             y: state.wira.position.y,
         };
-        for position in [near, far_position] {
+        for (id, position) in [(1, near), (2, far_position)] {
             state.enemies.push(EnemyUnit {
+                id,
                 kind: EnemyKind::PrajuritRival,
                 hp: EnemyKind::PrajuritRival.max_hp(),
                 position,
@@ -2030,7 +2095,7 @@ mod tests {
             EnemyKind::PrajuritRival.max_hp() - i32::try_from(WIRA_ATTACK_DAMAGE).unwrap()
         );
         assert_eq!(state.enemies[1].hp, EnemyKind::PrajuritRival.max_hp());
-        assert_eq!(state.wira_attack_targets, vec![near]);
+        assert_eq!(state.wira_attack_targets, vec![1]);
     }
 
     #[test]
@@ -2048,6 +2113,7 @@ mod tests {
         // by `resolve_deaths` would make the later `state.enemies[0]` index
         // panic instead of testing cooldown gating.
         state.enemies.push(EnemyUnit {
+            id: 1,
             kind: EnemyKind::PrajuritRival,
             hp: 100,
             position: state.wira.position,
@@ -2140,6 +2206,7 @@ mod tests {
         let mut state = minimal_state();
         let target = GridPosition { x: 1, y: 0 };
         state.enemies.push(EnemyUnit {
+            id: 1,
             kind: EnemyKind::PrajuritRival,
             hp: EnemyKind::PrajuritRival.max_hp(),
             position: target,

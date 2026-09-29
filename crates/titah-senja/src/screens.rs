@@ -905,10 +905,39 @@ pub fn despawn_dialog_screen(mut commands: Commands, query: Query<Entity, With<D
 const BUILDING_BUTTON_SIZE: Vec2 = Vec2::new(200.0, 52.0);
 const BUILDING_BUTTON_GAP: f32 = 12.0;
 const BUILDING_BUTTON_FONT_SIZE: f32 = 20.0;
-/// Size of the build-selection panel's two archetype buttons — wider/taller
-/// than `BUILDING_BUTTON_SIZE` so the two-line label (`build_option_label`)
-/// fits without overflowing into the next button.
+/// Floor size for the build-selection panel's three archetype buttons —
+/// wider/taller than `BUILDING_BUTTON_SIZE` so the two-line label
+/// (`build_option_label`) fits without overflowing into the next button.
+/// [`build_option_button_size`] grows past this floor for longer labels
+/// (e.g. Menara Sumpitan's extra poison line), and
+/// `spawn_build_selection_panel` applies the resulting max size to all
+/// three buttons uniformly so the row stays visually even.
 const BUILD_OPTION_BUTTON_SIZE: Vec2 = Vec2::new(280.0, 88.0);
+/// Rough per-character width for `BUILDING_BUTTON_FONT_SIZE`-sized text,
+/// used by [`build_option_button_size`] — same placeholder-art idiom as
+/// `DIALOG_NAMEPLATE_CHAR_WIDTH`, since no text-measurement API is
+/// available outside `bevy_text`'s internals. Deliberately generous (real
+/// glyphs average narrower than this): the box width also becomes
+/// `TextBounds`'s wrap width in `spawn_build_option_button`, so
+/// underestimating here lets a long line silently wrap into an unbudgeted
+/// extra line and overflow the box's bottom edge instead of just leaving
+/// unused side margin.
+const BUILD_OPTION_CHAR_WIDTH: f32 = 12.5;
+/// Total horizontal padding `build_option_button_size` adds around a
+/// label's longest line, and `spawn_build_option_button` splits evenly
+/// between the `TextBounds` inset and the left inset of the top-left
+/// anchored label text.
+const BUILD_OPTION_H_PADDING: f32 = 16.0;
+/// Rough per-line height for `BUILDING_BUTTON_FONT_SIZE`-sized text, used by
+/// [`build_option_button_size`] to grow a button past
+/// `BUILD_OPTION_BUTTON_SIZE`'s height for labels with more than two lines.
+const BUILD_OPTION_LINE_HEIGHT: f32 = 26.0;
+/// Total vertical padding `build_option_button_size` adds around a label's
+/// text block (tuned to reproduce `BUILD_OPTION_BUTTON_SIZE`'s existing
+/// 88px height for today's two-line labels), and `spawn_build_option_button`
+/// splits evenly into the top inset of the top-left anchored label text and
+/// the breathing room left below it.
+const BUILD_OPTION_V_PADDING: f32 = 36.0;
 const BUILDING_UPGRADE_COLOR: Color = Color::srgb(0.25, 0.5, 0.3);
 /// Upgrade button color once the tower is at `MAX_TOWER_TIER` or the player
 /// can't afford the next tier — the button is still drawn (so the panel's
@@ -1337,12 +1366,12 @@ pub fn handle_wira_info_click(
 /// the body area below the title rather than hugging it — so a taller panel
 /// doesn't just leave dead space between the row and the bottom border.
 #[allow(clippy::cast_precision_loss)] // button count is tiny (2-3), far below f32's mantissa
-fn build_option_positions(layout: &DialogLayout, count: usize) -> Vec<Vec2> {
+fn build_option_positions(layout: &DialogLayout, count: usize, button_size: Vec2) -> Vec<Vec2> {
     let panel_bottom = layout.panel_center.y - layout.panel_size.y / 2.0;
     let body_bottom = panel_bottom + DIALOG_PANEL_PADDING;
     let row_y = f32::midpoint(layout.text_top_y, body_bottom);
-    let step = BUILD_OPTION_BUTTON_SIZE.x + BUILDING_BUTTON_GAP;
-    let first_x = layout.text_x + BUILD_OPTION_BUTTON_SIZE.x / 2.0;
+    let step = button_size.x + BUILDING_BUTTON_GAP;
+    let first_x = layout.text_x + button_size.x / 2.0;
     (0..count)
         .map(|i| Vec2::new(first_x + step * i as f32, row_y))
         .collect()
@@ -1359,25 +1388,46 @@ fn build_option_label(kind: TowerKind) -> String {
     format!("{name}\n{cost} Emas — dmg {damage}, jangkauan {range}{poison}")
 }
 
+/// A build-option button's fill size, derived from its label — the same
+/// rough per-character/per-line heuristic idiom as [`nameplate_size`],
+/// floored at [`BUILD_OPTION_BUTTON_SIZE`]. Needed because Menara
+/// Sumpitan's label has a third (poison) line the other two archetypes'
+/// don't (see `poison_stat_line`), which the fixed floor size alone
+/// doesn't fit.
+#[allow(clippy::cast_precision_loss)] // label lines/chars are a few dozen, far below f32's mantissa
+fn build_option_button_size(label: &str) -> Vec2 {
+    let longest_line = label.lines().map(|line| line.chars().count()).max().unwrap_or(0);
+    let line_count = label.lines().count().max(1);
+    let width = (longest_line as f32).mul_add(BUILD_OPTION_CHAR_WIDTH, BUILD_OPTION_H_PADDING);
+    let height = (line_count as f32).mul_add(BUILD_OPTION_LINE_HEIGHT, BUILD_OPTION_V_PADDING);
+    Vec2::new(width, height).max(BUILD_OPTION_BUTTON_SIZE)
+}
+
 fn spawn_build_option_button(
     commands: &mut Commands,
     label: &str,
     color: Color,
     center: Vec2,
     kind: TowerKind,
+    size: Vec2,
 ) {
     commands.spawn((
         Sprite {
             color,
-            custom_size: Some(BUILD_OPTION_BUTTON_SIZE),
+            custom_size: Some(size),
             ..default()
         },
         Transform::from_translation(center.extend(PLAYING_PANEL_CONTENT_Z)),
         BuildSelectionUi,
         PlayingUi,
-        ClickableSize(BUILD_OPTION_BUTTON_SIZE),
+        ClickableSize(size),
         BuildOptionButton(kind),
     ));
+    let text_origin = center
+        + Vec2::new(
+            BUILD_OPTION_H_PADDING.mul_add(0.5, size.x * -0.5),
+            BUILD_OPTION_V_PADDING.mul_add(-0.5, size.y * 0.5),
+        );
     commands.spawn((
         Text2d::new(label),
         TextFont {
@@ -1385,8 +1435,9 @@ fn spawn_build_option_button(
             ..default()
         },
         TextColor(Color::WHITE),
-        TextBounds::new_horizontal(BUILD_OPTION_BUTTON_SIZE.x - 16.0),
-        Transform::from_translation(center.extend(PLAYING_PANEL_CONTENT_TOP_Z)),
+        TextBounds::new_horizontal(size.x - BUILD_OPTION_H_PADDING),
+        Anchor::TopLeft,
+        Transform::from_translation(text_origin.extend(PLAYING_PANEL_CONTENT_TOP_Z)),
         BuildSelectionUi,
         PlayingUi,
     ));
@@ -1404,9 +1455,15 @@ fn spawn_build_selection_panel(
     rank: Rank,
     windows: &Query<&Window>,
 ) {
+    let kinds = [TowerKind::MenaraTombak, TowerKind::MenaraPemanah, TowerKind::MenaraSumpitan];
+    let labels = kinds.map(build_option_label);
+    let button_size = labels
+        .iter()
+        .map(|label| build_option_button_size(label))
+        .fold(BUILD_OPTION_BUTTON_SIZE, Vec2::max);
+
     let layout = dialog_layout_with_height(window_half_extent(windows), BUILD_SELECTION_PANEL_HEIGHT);
-    let centers = build_option_positions(&layout, 3);
-    let (tombak_center, pemanah_center, sumpitan_center) = (centers[0], centers[1], centers[2]);
+    let centers = build_option_positions(&layout, kinds.len(), button_size);
 
     commands.spawn((
         Sprite {
@@ -1441,17 +1498,13 @@ fn spawn_build_selection_panel(
         PlayingUi,
     ));
 
-    for (kind, center) in [
-        (TowerKind::MenaraTombak, tombak_center),
-        (TowerKind::MenaraPemanah, pemanah_center),
-        (TowerKind::MenaraSumpitan, sumpitan_center),
-    ] {
+    for ((kind, label), center) in kinds.iter().zip(labels.iter()).zip(centers.iter()) {
         let color = if emas >= kind.place_cost() && rank >= kind.unlock_rank() {
             BUILDING_UPGRADE_COLOR
         } else {
             BUILDING_UPGRADE_DISABLED_COLOR
         };
-        spawn_build_option_button(commands, &build_option_label(kind), color, center, kind);
+        spawn_build_option_button(commands, label, color, *center, *kind, button_size);
     }
 }
 

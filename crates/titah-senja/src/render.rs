@@ -4,8 +4,9 @@ use bevy::sprite::Anchor;
 use bevy::text::TextBounds;
 
 use crate::components::{
-    EnemySprite, GateTile, GridTile, Level, NyawaRakyatBar, NyawaRakyatBarFill, PlayingUi,
-    Projectile, ProjectileSprite, ResourceHud, TowerRangeIndicator, TowerSprite, WiraSprite,
+    EnemyHpBar, EnemyId, EnemySprite, GateTile, GridTile, Level, NyawaRakyatBar,
+    NyawaRakyatBarFill, PlayingUi, Projectile, ProjectileSprite, ResourceHud, TowerRangeIndicator,
+    TowerSprite, WiraSprite,
 };
 use crate::game::{
     EARLY_WAVE_BONUS_EMAS, EnemyKind, EnemyUnit, GameState, GridPosition, MAX_TOWER_TIER,
@@ -96,10 +97,20 @@ const TOWER_RANGE_INDICATOR_COLOR: Color = Color::srgba(0.95, 0.85, 0.3, 0.25);
 /// idiom as every other piece of art in this file — deliberately small so it
 /// reads as "a shot in flight," not another tower/enemy.
 const PROJECTILE_SIZE: Vec2 = Vec2::splat(8.0);
-/// How long a projectile takes to fly from tower to target, in seconds.
-/// Short enough to read as "instant-ish" (the damage it represents already
-/// landed the moment the tick ran) while still being visible at 60 FPS.
-const PROJECTILE_DURATION_SECS: f32 = 0.15;
+/// How fast a projectile closes on its target, in world units per second.
+/// ~19 tiles/second at [`TILE_SIZE`], so even the longest tower range (3
+/// cells) is crossed in well under a fifth of a second — fast enough to read
+/// as "instant-ish" (the damage it represents already landed the moment the
+/// tick ran) while the curve toward a moving enemy is still visible at 60 FPS.
+pub(crate) const PROJECTILE_SPEED: f32 = 900.0;
+/// Hard upper bound on a projectile's lifetime, in seconds. Arrival retires
+/// a projectile long before this; this only exists so one whose target keeps
+/// outrunning it can never accumulate on screen forever.
+pub(crate) const PROJECTILE_MAX_LIFETIME_SECS: f32 = 1.0;
+/// How close a projectile must get to its target before it counts as having
+/// arrived, in world units — half its own quad, so it despawns the frame it
+/// visually overlaps the target rather than jittering around it.
+pub(crate) const PROJECTILE_ARRIVAL_EPSILON: f32 = PROJECTILE_SIZE.x / 2.0;
 
 const ENEMY_HP_BAR_SIZE: Vec2 = Vec2::new((TILE_SIZE - CELL_GAP) * 0.7, 5.0);
 /// Vertical gap between an enemy's quad and the HP bar floating above it.
@@ -290,16 +301,22 @@ pub(crate) fn spawn_tower_range_indicator(
     }
 }
 
-/// Spawns one short-lived visual projectile flying from `origin` to
-/// `target` — a cosmetic overlay on top of `game::resolve_tower_damage`'s
-/// instant hitscan `AoE`, not a timing change: the damage it represents
-/// already applied the moment the tick ran, this only gives the player
-/// something to see. `color` lets the caller tie a projectile back to the
-/// archetype that fired it (see [`tower_color`]).
-pub(crate) fn spawn_projectile(commands: &mut Commands, origin: Vec3, target: Vec3, color: Color) {
+/// Spawns one short-lived visual projectile at `origin`, homing toward
+/// `target_enemy` (falling back to `last_known_target` once that entity is
+/// gone) — a cosmetic overlay on top of `game::resolve_tower_damage`'s
+/// instant hitscan, not a timing change: the damage it represents already
+/// applied the moment the tick ran, this only gives the player something to
+/// see. `color` lets the caller tie a projectile back to the archetype that
+/// fired it (see [`tower_color`]).
+pub(crate) fn spawn_projectile(
+    commands: &mut Commands,
+    origin: Vec3,
+    last_known_target: Vec3,
+    target_enemy: Option<Entity>,
+    color: Color,
+) {
     let mut spawn_translation = origin;
     spawn_translation.z = PROJECTILE_Z;
-    let target = Vec3::new(target.x, target.y, PROJECTILE_Z);
     commands.spawn((
         Sprite {
             color,
@@ -308,25 +325,29 @@ pub(crate) fn spawn_projectile(commands: &mut Commands, origin: Vec3, target: Ve
         },
         Transform::from_translation(spawn_translation),
         Projectile {
-            origin: spawn_translation,
-            target,
+            target_enemy,
+            last_known_target,
             elapsed: 0.0,
-            duration: PROJECTILE_DURATION_SECS,
+            max_lifetime: PROJECTILE_MAX_LIFETIME_SECS,
         },
         ProjectileSprite,
         PlayingUi,
     ));
 }
 
-/// Placeholder enemy art: a small colored quad per archetype, positioned by
-/// lerping between the path cell it last reached and the next one, by
-/// `progress` — the same solid-`Sprite` idiom as [`spawn_tower_sprite`].
-pub(crate) fn spawn_enemy_sprite(
-    commands: &mut Commands,
+/// Size of an enemy's placeholder quad.
+const ENEMY_SIZE: Vec2 = Vec2::splat((TILE_SIZE - CELL_GAP) * 0.5);
+
+/// Where an enemy currently draws: the world position of the path cell it
+/// last reached, lerped toward the next one by its cosmetic `progress`.
+/// Shared by [`spawn_enemy_sprite`], [`spawn_enemy_hp_bar`] and
+/// `sync::sync_enemies` (which moves an already-spawned quad in place), so
+/// the three can't drift apart.
+pub(crate) fn enemy_world_position(
     enemy: &EnemyUnit,
     path: &[GridPosition],
     state_size: (i32, i32),
-) {
+) -> Vec3 {
     let (grid_width, grid_height) = state_size;
     let from = cell_to_world(enemy.position, grid_width, grid_height);
     let next_cell = path
@@ -336,26 +357,47 @@ pub(crate) fn spawn_enemy_sprite(
     let to = cell_to_world(next_cell, grid_width, grid_height);
     let mut translation = from.lerp(to, enemy.progress.clamp(0.0, 1.0));
     translation.z = ENEMY_Z;
-    let enemy_size = Vec2::splat((TILE_SIZE - CELL_GAP) * 0.5);
+    translation
+}
+
+/// Placeholder enemy art: a small colored quad per archetype, tagged with
+/// the enemy's [`EnemyId`] so `sync::sync_enemies` can keep this exact
+/// entity alive (and projectiles keep chasing it) for as long as the enemy
+/// lives — the same solid-`Sprite` idiom as [`spawn_tower_sprite`].
+pub(crate) fn spawn_enemy_sprite(
+    commands: &mut Commands,
+    enemy: &EnemyUnit,
+    path: &[GridPosition],
+    state_size: (i32, i32),
+) {
     commands.spawn((
         Sprite {
             color: enemy_color(enemy.kind),
-            custom_size: Some(enemy_size),
+            custom_size: Some(ENEMY_SIZE),
             ..default()
         },
-        Transform::from_translation(translation),
+        Transform::from_translation(enemy_world_position(enemy, path, state_size)),
         EnemySprite,
+        EnemyId(enemy.id),
         PlayingUi,
     ));
+}
 
-    // The bar is two more `EnemySprite`-tagged entities rather than children
-    // of the quad above: `sync_enemies` rebuilds the whole enemy set from
-    // `GameState` every time it changes, so anything tagged with the marker
-    // it despawns by is refreshed for free — no parent/child bookkeeping and
-    // no per-frame HP diffing.
+/// The two quads of an enemy's floating HP bar. Tagged [`EnemyHpBar`]
+/// rather than [`EnemySprite`] and spawned as siblings rather than children
+/// of the enemy quad: both width and color track HP, which changes every
+/// tick, so `sync::sync_enemies` rebuilds the whole set each time it runs —
+/// no parent/child bookkeeping and no per-bar HP diffing.
+pub(crate) fn spawn_enemy_hp_bar(
+    commands: &mut Commands,
+    enemy: &EnemyUnit,
+    path: &[GridPosition],
+    state_size: (i32, i32),
+) {
+    let translation = enemy_world_position(enemy, path, state_size);
     let bar_center = Vec2::new(
         translation.x,
-        translation.y + enemy_size.y / 2.0 + ENEMY_HP_BAR_GAP + ENEMY_HP_BAR_SIZE.y / 2.0,
+        translation.y + ENEMY_SIZE.y / 2.0 + ENEMY_HP_BAR_GAP + ENEMY_HP_BAR_SIZE.y / 2.0,
     );
     commands.spawn((
         Sprite {
@@ -364,7 +406,7 @@ pub(crate) fn spawn_enemy_sprite(
             ..default()
         },
         Transform::from_translation(bar_center.extend(ENEMY_HP_BAR_Z)),
-        EnemySprite,
+        EnemyHpBar,
         PlayingUi,
     ));
     let ratio = enemy_hp_ratio(enemy);
@@ -378,7 +420,7 @@ pub(crate) fn spawn_enemy_sprite(
         Transform::from_translation(
             bar_fill_origin(bar_center, ENEMY_HP_BAR_SIZE).extend(ENEMY_HP_BAR_Z + 0.01),
         ),
-        EnemySprite,
+        EnemyHpBar,
         PlayingUi,
     ));
 }
@@ -532,9 +574,8 @@ pub(crate) fn hud_text(state: &GameState) -> String {
     let nyawa_rakyat = state.nyawa_rakyat;
     format!(
         "Emas: {emas}   Nyawa Rakyat: {nyawa_rakyat}\n\
-         klik sel kosong=pilih bangunan   klik menara=info   shift+klik=jual\n\
          {wave_line}   [Space] trigger wave early (+{EARLY_WAVE_BONUS_EMAS} Emas)\n\
-         {wira_line}   [W] select Wira, click=move   klik Wira=info"
+         {wira_line} "
     )
 }
 
