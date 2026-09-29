@@ -23,14 +23,42 @@ pub(crate) fn chebyshev_distance(a: GridPosition, b: GridPosition) -> i32 {
     (a.x - b.x).abs().max((a.y - b.y).abs())
 }
 
+/// Wira's meta-progression tier (`CONTEXT.md`): advances once per Babak
+/// completed, each unlocking new Tower Archetypes and/or Wira skills.
+/// Variant order matches campaign order so `PartialOrd`/`Ord` express
+/// "is the player's rank high enough" directly (`self.rank >=
+/// kind.unlock_rank()`). Only `Prajurit` is reachable today — Babak I
+/// (`levels::babak_1_levels`) never grants higher — but `TowerKind`
+/// already needs `Kopral` for [`TowerKind::MenaraSumpitan`], so the full
+/// progression is declared now rather than piecemeal per Babak.
+// `Kapten`/`Komandan`/`Panglima` aren't constructed until later Babak
+// tickets grant them — declared now so `Ord` reflects the whole
+// progression rather than being extended (and silently re-ordered) later.
+#[allow(dead_code)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Rank {
+    Prajurit,
+    Kopral,
+    Kapten,
+    Komandan,
+    Panglima,
+}
+
 /// Rank Prajurit's two Tower Archetypes (`CONTEXT.md`): a melee
 /// adjacent-only tower and a ranged one. Later Rank unlock more.
+// Shared "Menara" prefix is the domain vocabulary (`CONTEXT.md`: every
+// Tower Archetype is a "Menara ..."), not an accidental naming collision.
+#[allow(clippy::enum_variant_names)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TowerKind {
     /// Melee Tower Archetype: cheap, hits hard, adjacent cells only.
     MenaraTombak,
     /// Ranged Tower Archetype: pricier, lower damage, reaches further.
     MenaraPemanah,
+    /// Rank Kopral's ranged status-effect Tower Archetype (#31): applies a
+    /// poison damage-over-time on top of its instant hit, rather than
+    /// relying on instant damage alone.
+    MenaraSumpitan,
 }
 
 /// The highest tier a tower can be upgraded to (`CONTEXT.md`: every Tower
@@ -56,6 +84,7 @@ impl TowerKind {
         match self {
             Self::MenaraTombak => 20,
             Self::MenaraPemanah => 30,
+            Self::MenaraSumpitan => 25,
         }
     }
 
@@ -66,6 +95,9 @@ impl TowerKind {
         match self {
             Self::MenaraTombak => 5,
             Self::MenaraPemanah => 3,
+            // Low: MenaraSumpitan's power is meant to come from its poison
+            // DoT (see `poison_magnitude`), not its instant hit.
+            Self::MenaraSumpitan => 2,
         }
     }
 
@@ -76,7 +108,38 @@ impl TowerKind {
     pub fn range(self) -> u32 {
         match self {
             Self::MenaraTombak => 1,
-            Self::MenaraPemanah => 3,
+            Self::MenaraPemanah | Self::MenaraSumpitan => 3,
+        }
+    }
+
+    /// The minimum [`Rank`] required to place this archetype (`CONTEXT.md`:
+    /// each Rank unlocks new Tower Archetypes). Checked by
+    /// [`GameState::place_tower`].
+    #[must_use]
+    pub fn unlock_rank(self) -> Rank {
+        match self {
+            Self::MenaraTombak | Self::MenaraPemanah => Rank::Prajurit,
+            Self::MenaraSumpitan => Rank::Kopral,
+        }
+    }
+
+    /// Poison damage-per-tick a tier-`tier` tower of this archetype applies
+    /// on hit, or `None` for archetypes without a poison `DoT`. Scales with
+    /// tier using the same halves-multiplier idiom as [`tower_stats`]'s
+    /// instant-damage scaling, for consistency. Placeholder economy value
+    /// (see [`TowerKind::place_cost`]).
+    #[must_use]
+    pub fn poison_magnitude(self, tier: u8) -> Option<u32> {
+        /// Base (tier-1) poison damage per tick, before tier scaling.
+        const BASE_POISON_MAGNITUDE: u32 = 4;
+
+        match self {
+            Self::MenaraTombak | Self::MenaraPemanah => None,
+            Self::MenaraSumpitan => {
+                let tier = tier.clamp(1, MAX_TOWER_TIER);
+                let damage_halves = u32::from(tier) + 1;
+                Some(BASE_POISON_MAGNITUDE * damage_halves / 2)
+            }
         }
     }
 
@@ -103,6 +166,10 @@ impl TowerKind {
             }
             Self::MenaraPemanah => {
                 "Menara jarak jauh: lebih mahal dan lemah, tapi jangkauannya lebih luas."
+            }
+            Self::MenaraSumpitan => {
+                "Menara racun: damage instan kecil, tapi menambahkan racun yang terus \
+                 melukai musuh selama beberapa giliran."
             }
         }
     }
@@ -165,6 +232,8 @@ pub enum TowerActionError {
     AlreadyMaxTier,
     /// The player cannot afford the placement or upgrade.
     NotEnoughEmas,
+    /// The player's [`Rank`] is below `kind`'s [`TowerKind::unlock_rank`].
+    RankTooLow,
 }
 
 /// The three regular Enemy Archetypes fought in Babak I (`CONTEXT.md`):
@@ -268,7 +337,28 @@ pub struct EnemyUnit {
     /// `0.0..1.0` fraction of the way from `path[path_index]` toward
     /// `path[path_index + 1]`. Cosmetic only.
     pub progress: f32,
+    /// This enemy's active poison damage-over-time, if any (#31: the first
+    /// status effect in the game — a small, additive extension of
+    /// `EnemyUnit`, not a redesign). Applied/refreshed by
+    /// [`GameState::resolve_tower_damage`], ticked down by
+    /// [`GameState::resolve_poison_damage`].
+    pub poison: Option<PoisonStatus>,
 }
+
+/// An enemy's active poison damage-over-time: how much it deals each tick
+/// and how many ticks remain. A fresh hit from a poison-applying tower
+/// (e.g. [`TowerKind::MenaraSumpitan`]) **refreshes** this outright
+/// (replaces `magnitude`/`remaining_ticks`) rather than stacking multiple
+/// instances — see [`GameState::resolve_tower_damage`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PoisonStatus {
+    pub magnitude: i32,
+    pub remaining_ticks: u32,
+}
+
+/// How many [`GameState::advance_tick`] calls a poison application lasts.
+/// Placeholder economy value (see [`TowerKind::place_cost`]).
+pub const POISON_DURATION_TICKS: u32 = 4;
 
 impl EnemyUnit {
     fn spawn(kind: EnemyKind, path: &[GridPosition]) -> Self {
@@ -278,6 +368,7 @@ impl EnemyUnit {
             position: path[0],
             path_index: 0,
             progress: 0.0,
+            poison: None,
         }
     }
 }
@@ -427,6 +518,11 @@ pub struct GameState {
     /// starting Nyawa Rakyat is per-level authored data (see
     /// `levels::LevelDefinition::starting_nyawa_rakyat`), not a constant.
     pub max_nyawa_rakyat: u32,
+    /// The player's current [`Rank`], gating which `TowerKind`s
+    /// [`GameState::place_tower`] accepts. Babak I (`levels.rs`) always
+    /// builds levels at `Rank::Prajurit`; higher ranks are granted by later
+    /// Babak's own tickets (not yet implemented).
+    pub rank: Rank,
 }
 
 impl GameState {
@@ -473,6 +569,9 @@ impl GameState {
         }
         if self.tower_at(position).is_some() || position == self.wira.position {
             return Err(TowerActionError::CellOccupied);
+        }
+        if kind.unlock_rank() > self.rank {
+            return Err(TowerActionError::RankTooLow);
         }
         let cost = kind.place_cost();
         if self.emas < cost {
@@ -592,13 +691,16 @@ impl GameState {
     /// from the active wave (and advances the wave countdown/auto-starts
     /// the next wave when it elapses), moves enemies along the fixed path,
     /// resolves tower damage and Wira's automatic attack against enemies in
-    /// range, removes dead enemies (awarding Emas), and removes
-    /// gate-reaching enemies (reducing Nyawa Rakyat).
+    /// range, ticks down active poison statuses (see
+    /// [`GameState::resolve_poison_damage`]), removes dead enemies
+    /// (awarding Emas), and removes gate-reaching enemies (reducing Nyawa
+    /// Rakyat).
     pub fn advance_tick(&mut self, dt: f32) {
         self.advance_wave_timer(dt);
         self.move_enemies(dt);
         self.resolve_tower_damage();
         self.resolve_wira_attack();
+        self.resolve_poison_damage();
         self.resolve_deaths();
     }
 
@@ -742,7 +844,11 @@ impl GameState {
     /// Applies each tower's damage to the single nearest enemy within its
     /// [`tower_stats`] range (Chebyshev distance), once per tower per tick —
     /// single-target, not `AoE`. Ties (equal distance) resolve to whichever
-    /// enemy comes first in `self.enemies`.
+    /// enemy comes first in `self.enemies`. A hit from a poison-applying
+    /// tower (e.g. [`TowerKind::MenaraSumpitan`], see
+    /// [`TowerKind::poison_magnitude`]) also refreshes that same enemy's
+    /// [`PoisonStatus`] outright — replacing any existing one, not stacking
+    /// with it — alongside its instant damage.
     /// [`GameState::tower_attack_targets`] records who was just hit, purely
     /// for `sync::spawn_attack_projectiles`'s visual feedback.
     fn resolve_tower_damage(&mut self) {
@@ -757,8 +863,32 @@ impl GameState {
                 .min_by_key(|enemy| chebyshev_distance(tower.position, enemy.position));
             if let Some(enemy) = nearest {
                 enemy.hp -= i32::try_from(stats.damage).unwrap_or(i32::MAX);
+                if let Some(magnitude) = tower.kind.poison_magnitude(tower.tier) {
+                    enemy.poison = Some(PoisonStatus {
+                        magnitude: i32::try_from(magnitude).unwrap_or(i32::MAX),
+                        remaining_ticks: POISON_DURATION_TICKS,
+                    });
+                }
                 self.tower_attack_targets
                     .push((tower.position, enemy.position));
+            }
+        }
+    }
+
+    /// Applies each poisoned enemy's [`PoisonStatus::magnitude`] as damage,
+    /// decrements `remaining_ticks`, and clears the status once it reaches
+    /// zero. Runs once per [`GameState::advance_tick`], independent of
+    /// `dt`, matching how [`resolve_tower_damage`] applies damage "per
+    /// tick" rather than per second.
+    fn resolve_poison_damage(&mut self) {
+        for enemy in &mut self.enemies {
+            let Some(status) = enemy.poison.as_mut() else {
+                continue;
+            };
+            enemy.hp -= status.magnitude;
+            status.remaining_ticks = status.remaining_ticks.saturating_sub(1);
+            if status.remaining_ticks == 0 {
+                enemy.poison = None;
             }
         }
     }
@@ -836,6 +966,7 @@ mod tests {
             emas: 10,
             nyawa_rakyat: 5,
             max_nyawa_rakyat: 5,
+            rank: Rank::Prajurit,
         }
     }
 
@@ -974,6 +1105,65 @@ mod tests {
             Err(TowerActionError::NotEnoughEmas)
         );
         assert_eq!(state, before);
+    }
+
+    #[test]
+    fn place_tower_is_rejected_below_the_archetypes_unlock_rank_leaving_state_unchanged() {
+        let mut state = minimal_state();
+        state.emas = 100;
+        assert_eq!(state.rank, Rank::Prajurit);
+        let before = state.clone();
+
+        assert_eq!(
+            state.place_tower(GridPosition { x: 1, y: 0 }, TowerKind::MenaraSumpitan),
+            Err(TowerActionError::RankTooLow)
+        );
+        assert_eq!(state, before);
+    }
+
+    #[test]
+    fn place_tower_accepts_menara_sumpitan_once_rank_kopral_is_reached() {
+        let mut state = minimal_state();
+        state.emas = 100;
+        state.rank = Rank::Kopral;
+
+        let position = GridPosition { x: 1, y: 0 };
+        assert_eq!(
+            state.place_tower(position, TowerKind::MenaraSumpitan),
+            Ok(())
+        );
+        assert_eq!(
+            state.tower_at(position).unwrap().kind,
+            TowerKind::MenaraSumpitan
+        );
+    }
+
+    #[test]
+    fn menara_sumpitan_walks_through_exactly_three_tiers_and_sells_for_partial_refund() {
+        let mut state = minimal_state();
+        state.emas = 100;
+        state.rank = Rank::Kopral;
+        let position = GridPosition { x: 0, y: 0 };
+        state
+            .place_tower(position, TowerKind::MenaraSumpitan)
+            .expect("placement on an open cell should succeed");
+        assert_eq!(state.emas, 75);
+
+        // tier 1 -> 2 costs base_place_cost * 1 == 25
+        assert_eq!(state.upgrade_tower(position), Ok(2));
+        assert_eq!(state.emas, 50);
+        // tier 2 -> 3 costs base_place_cost * 2 == 50
+        assert_eq!(state.upgrade_tower(position), Ok(3));
+        assert_eq!(state.emas, 0);
+        assert_eq!(
+            state.upgrade_tower(position),
+            Err(TowerActionError::AlreadyMaxTier)
+        );
+
+        // 50% of the 25 + 25 + 50 = 100 Emas spent on this tower.
+        assert_eq!(state.sell_tower(position), Ok(50));
+        assert_eq!(state.emas, 50);
+        assert!(state.towers.is_empty());
     }
 
     #[test]
@@ -1183,6 +1373,7 @@ mod tests {
             position: GridPosition { x: 1, y: 1 },
             path_index: 1,
             progress: 0.0,
+            poison: None,
         });
 
         state.advance_tick(0.0);
@@ -1207,6 +1398,7 @@ mod tests {
             position: GridPosition { x: 2, y: 1 },
             path_index: 2,
             progress: 0.0,
+            poison: None,
         });
 
         state.advance_tick(0.0);
@@ -1230,6 +1422,7 @@ mod tests {
             position: GridPosition { x: 0, y: 1 },
             path_index: 0,
             progress: 0.0,
+            poison: None,
         });
         state.enemies.push(EnemyUnit {
             kind: EnemyKind::PrajuritRival,
@@ -1237,6 +1430,7 @@ mod tests {
             position: GridPosition { x: 2, y: 1 },
             path_index: 2,
             progress: 0.0,
+            poison: None,
         });
 
         state.advance_tick(0.0);
@@ -1268,6 +1462,7 @@ mod tests {
             position: GridPosition { x: 1, y: 1 },
             path_index: 1,
             progress: 0.0,
+            poison: None,
         });
         let emas_before = state.emas;
 
@@ -1281,6 +1476,147 @@ mod tests {
     }
 
     #[test]
+    fn menara_sumpitan_hit_deals_instant_damage_and_applies_poison() {
+        let mut state = minimal_state();
+        state.emas = 100;
+        state.rank = Rank::Kopral;
+        // Out of Wira's `WIRA_ATTACK_RANGE` so his automatic attack doesn't
+        // add unrelated damage — this test is only about tower damage/poison.
+        state.wira.position = GridPosition { x: -10, y: -10 };
+        state
+            .place_tower(GridPosition { x: 1, y: 0 }, TowerKind::MenaraSumpitan)
+            .expect("placement on an open cell should succeed");
+        state.enemies.push(EnemyUnit {
+            kind: EnemyKind::PerampokBayangan,
+            hp: 30,
+            position: GridPosition { x: 1, y: 1 },
+            path_index: 1,
+            progress: 0.0,
+            poison: None,
+        });
+
+        state.advance_tick(0.0);
+
+        let instant_damage = tower_stats(TowerKind::MenaraSumpitan, 1).damage;
+        let poison_magnitude = TowerKind::MenaraSumpitan.poison_magnitude(1).unwrap();
+        assert_eq!(
+            state.enemies[0].hp,
+            30 - i32::try_from(instant_damage).unwrap() - i32::try_from(poison_magnitude).unwrap()
+        );
+        assert_eq!(
+            state.enemies[0].poison,
+            Some(PoisonStatus {
+                magnitude: i32::try_from(poison_magnitude).unwrap(),
+                remaining_ticks: POISON_DURATION_TICKS - 1,
+            })
+        );
+    }
+
+    #[test]
+    fn poison_ticks_down_and_applies_damage_across_multiple_ticks_then_expires() {
+        let mut state = minimal_state();
+        // Out of Wira's `WIRA_ATTACK_RANGE` so his automatic attack doesn't
+        // add unrelated damage — this test is only about poison ticking.
+        state.wira.position = GridPosition { x: -10, y: -10 };
+        state.enemies.push(EnemyUnit {
+            kind: EnemyKind::PerampokBayangan,
+            hp: 30,
+            position: GridPosition { x: 1, y: 1 },
+            path_index: 1,
+            progress: 0.0,
+            poison: Some(PoisonStatus {
+                magnitude: 3,
+                remaining_ticks: 2,
+            }),
+        });
+
+        state.advance_tick(0.0);
+        assert_eq!(state.enemies[0].hp, 27);
+        assert_eq!(
+            state.enemies[0].poison,
+            Some(PoisonStatus {
+                magnitude: 3,
+                remaining_ticks: 1
+            })
+        );
+
+        state.advance_tick(0.0);
+        assert_eq!(state.enemies[0].hp, 24);
+        assert_eq!(state.enemies[0].poison, None);
+
+        // Poison expired: a further tick deals no more damage.
+        state.advance_tick(0.0);
+        assert_eq!(state.enemies[0].hp, 24);
+    }
+
+    #[test]
+    fn repeat_hit_on_an_already_poisoned_enemy_refreshes_rather_than_stacks() {
+        let mut state = minimal_state();
+        state.emas = 100;
+        state.rank = Rank::Kopral;
+        // Out of Wira's `WIRA_ATTACK_RANGE` so his automatic attack doesn't
+        // add unrelated damage — this test is only about tower damage/poison.
+        state.wira.position = GridPosition { x: -10, y: -10 };
+        state
+            .place_tower(GridPosition { x: 1, y: 0 }, TowerKind::MenaraSumpitan)
+            .expect("placement on an open cell should succeed");
+        state.enemies.push(EnemyUnit {
+            kind: EnemyKind::KomandanBayangan,
+            hp: 200,
+            position: GridPosition { x: 1, y: 1 },
+            path_index: 1,
+            progress: 0.0,
+            // A stale application from some earlier, different source: a
+            // much higher magnitude and about to expire.
+            poison: Some(PoisonStatus {
+                magnitude: 999,
+                remaining_ticks: 1,
+            }),
+        });
+
+        state.advance_tick(0.0);
+
+        let poison_magnitude = TowerKind::MenaraSumpitan.poison_magnitude(1).unwrap();
+        // Refreshed to the new hit's magnitude/duration, not summed with
+        // the stale 999-magnitude application.
+        assert_eq!(
+            state.enemies[0].poison,
+            Some(PoisonStatus {
+                magnitude: i32::try_from(poison_magnitude).unwrap(),
+                remaining_ticks: POISON_DURATION_TICKS - 1,
+            })
+        );
+    }
+
+    #[test]
+    fn enemy_killed_by_poison_damage_alone_is_removed_and_awards_emas() {
+        let mut state = minimal_state();
+        // Out of Wira's `WIRA_ATTACK_RANGE` so his automatic attack doesn't
+        // also contribute damage — this test is only about poison alone.
+        state.wira.position = GridPosition { x: -10, y: -10 };
+        state.enemies.push(EnemyUnit {
+            kind: EnemyKind::PemanahBayangan,
+            hp: 3,
+            position: GridPosition { x: 1, y: 1 },
+            path_index: 1,
+            progress: 0.0,
+            poison: Some(PoisonStatus {
+                magnitude: 3,
+                remaining_ticks: 1,
+            }),
+        });
+        let emas_before = state.emas;
+
+        state.advance_tick(0.0);
+
+        assert!(state.enemies.is_empty());
+        assert_eq!(
+            state.emas,
+            emas_before + EnemyKind::PemanahBayangan.emas_reward()
+        );
+    }
+
+    #[test]
     fn enemy_reaching_the_gate_reduces_nyawa_rakyat_and_is_removed() {
         let mut state = minimal_state();
         let last_index = state.path.len() - 1;
@@ -1290,6 +1626,7 @@ mod tests {
             position: state.path[last_index],
             path_index: last_index,
             progress: 0.0,
+            poison: None,
         });
         let nyawa_before = state.nyawa_rakyat;
 
@@ -1312,6 +1649,7 @@ mod tests {
             position: state.path[0],
             path_index: 0,
             progress: 0.0,
+            poison: None,
         });
 
         state.advance_tick(0.5);
@@ -1331,6 +1669,7 @@ mod tests {
             position: state.path[0],
             path_index: 0,
             progress: 0.0,
+            poison: None,
         });
 
         // speed 1.2 * dt 2.0 == 2.4: crosses two full cells (path has 3
@@ -1522,6 +1861,7 @@ mod tests {
             position: state.path[0],
             path_index: 0,
             progress: 0.0,
+            poison: None,
         });
         assert_eq!(state.outcome(), LevelOutcome::InProgress);
     }
@@ -1570,6 +1910,7 @@ mod tests {
             position: boss_state.path[boss_last_index],
             path_index: boss_last_index,
             progress: 0.0,
+            poison: None,
         });
         let boss_nyawa_before = boss_state.nyawa_rakyat;
         boss_state.advance_tick(2.0);
@@ -1582,6 +1923,7 @@ mod tests {
             position: regular_state.path[regular_last_index],
             path_index: regular_last_index,
             progress: 0.0,
+            poison: None,
         });
         let regular_nyawa_before = regular_state.nyawa_rakyat;
         regular_state.advance_tick(2.0);
@@ -1602,6 +1944,7 @@ mod tests {
             position: state.wira.position,
             path_index: 0,
             progress: 0.0,
+            poison: None,
         });
 
         state.advance_tick(TICK_DURATION_SECS);
@@ -1627,6 +1970,7 @@ mod tests {
             position: far_position,
             path_index: 0,
             progress: 0.0,
+            poison: None,
         });
 
         state.advance_tick(TICK_DURATION_SECS);
@@ -1649,6 +1993,7 @@ mod tests {
             position: boundary_position,
             path_index: 0,
             progress: 0.0,
+            poison: None,
         });
 
         state.advance_tick(TICK_DURATION_SECS);
@@ -1674,6 +2019,7 @@ mod tests {
                 position,
                 path_index: 0,
                 progress: 0.0,
+                poison: None,
             });
         }
 
@@ -1707,6 +2053,7 @@ mod tests {
             position: state.wira.position,
             path_index: 0,
             progress: 0.0,
+            poison: None,
         });
         state.advance_tick(TICK_DURATION_SECS);
         let hp_after_first_hit = state.enemies[0].hp;
@@ -1798,6 +2145,7 @@ mod tests {
             position: target,
             path_index: 0,
             progress: 0.0,
+            poison: None,
         });
 
         assert_eq!(state.move_wira(target), Ok(()));

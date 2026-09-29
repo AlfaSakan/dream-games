@@ -20,8 +20,8 @@ use crate::components::{
 };
 use crate::dialog::{DialogOutcome, PendingDialog, recruitment_dialog, resolution_dialog};
 use crate::game::{
-    LevelOutcome, MAX_TOWER_TIER, PlacedTower, SELL_REFUND_PERCENT, TowerKind, TowerStats,
-    WIRA_ATTACK_DAMAGE, WIRA_ATTACK_RANGE, WiraState, tower_stats,
+    LevelOutcome, MAX_TOWER_TIER, POISON_DURATION_TICKS, PlacedTower, Rank, SELL_REFUND_PERCENT,
+    TowerKind, TowerStats, WIRA_ATTACK_DAMAGE, WIRA_ATTACK_RANGE, WiraState, tower_stats,
 };
 use crate::levels::{BABAK_I_LEVEL_COUNT, babak_1_levels};
 use crate::progress;
@@ -918,17 +918,27 @@ const BUILDING_UPGRADE_DISABLED_COLOR: Color = Color::srgb(0.28, 0.28, 0.3);
 /// red/brown so it doesn't read as another shade of the upgrade button.
 const SELL_BUTTON_COLOR: Color = Color::srgb(0.55, 0.25, 0.2);
 
-/// Where the info panel's two buttons sit inside a panel laid out by
-/// [`dialog_layout`]: stacked against its right edge, vertically centered.
-fn building_button_positions(layout: &DialogLayout) -> (Vec2, Vec2) {
+/// `count` button centers stacked against the panel's right edge, evenly
+/// spaced and vertically centered as a group — the shared layout both
+/// [`building_button_positions`] (2: Upgrade/Jual) and
+/// [`spawn_build_selection_panel`] (one per `TowerKind`) build on.
+#[allow(clippy::cast_precision_loss)] // button count is tiny (2-3), far below f32's mantissa
+fn stacked_button_positions(layout: &DialogLayout, count: usize) -> Vec<Vec2> {
     let x = layout.panel_center.x + layout.panel_size.x / 2.0
         - DIALOG_PANEL_PADDING
         - BUILDING_BUTTON_SIZE.x / 2.0;
-    let half_stack = f32::midpoint(BUILDING_BUTTON_SIZE.y, BUILDING_BUTTON_GAP);
-    (
-        Vec2::new(x, layout.panel_center.y + half_stack),
-        Vec2::new(x, layout.panel_center.y - half_stack),
-    )
+    let step = BUILDING_BUTTON_SIZE.y + BUILDING_BUTTON_GAP;
+    let top_offset = step * (count.saturating_sub(1) as f32) / 2.0;
+    (0..count)
+        .map(|i| Vec2::new(x, layout.panel_center.y + top_offset - step * i as f32))
+        .collect()
+}
+
+/// Where the info panel's two buttons (Upgrade/Jual) sit inside a panel
+/// laid out by [`dialog_layout`]. See [`stacked_button_positions`].
+fn building_button_positions(layout: &DialogLayout) -> (Vec2, Vec2) {
+    let positions = stacked_button_positions(layout, 2);
+    (positions[0], positions[1])
 }
 
 /// The panel's stats body — tier, combat numbers, and what the next tier
@@ -939,6 +949,7 @@ fn building_info_text(tower: &PlacedTower) -> String {
     let range = stats.range;
     let tier = tower.tier;
     let description = tower.kind.description();
+    let poison = poison_stat_line(tower.kind, tower.tier);
     let next = match tower.kind.upgrade_cost(tower.tier) {
         Some(cost) => format!("Biaya naik tingkat: {cost} Emas"),
         None => "Sudah tingkat maksimal".to_string(),
@@ -946,9 +957,22 @@ fn building_info_text(tower: &PlacedTower) -> String {
     format!(
         "{description}\n\
          Tingkat: {tier}/{MAX_TOWER_TIER}\n\
-         Damage: {damage}   Jangkauan: {range}\n\
+         Damage: {damage}   Jangkauan: {range}{poison}\n\
          {next}"
     )
+}
+
+/// A `\nRacun: ...` line describing `kind`'s poison damage-over-time at
+/// `tier` (see [`TowerKind::poison_magnitude`]), or an empty string for
+/// archetypes without one — shared by [`building_info_text`] and
+/// [`build_option_label`] so Menara Sumpitan's `DoT` (its actual power,
+/// given its deliberately low instant [`TowerKind::base_damage`]) isn't
+/// invisible in either panel.
+fn poison_stat_line(kind: TowerKind, tier: u8) -> String {
+    match kind.poison_magnitude(tier) {
+        Some(magnitude) => format!("\nRacun: {magnitude}/tick selama {POISON_DURATION_TICKS} tick"),
+        None => String::new(),
+    }
 }
 
 fn spawn_building_button(
@@ -1307,18 +1331,21 @@ pub fn handle_wira_info_click(
     panel.0 = false;
 }
 
-/// Where the build-selection panel's two archetype buttons sit: a
+/// Where the build-selection panel's `count` archetype buttons sit: a
 /// horizontal row starting at the panel's left content edge (the same
 /// `text_x` anchor the "Pilih Bangunan" title uses), vertically centered in
 /// the body area below the title rather than hugging it — so a taller panel
 /// doesn't just leave dead space between the row and the bottom border.
-fn build_option_positions(layout: &DialogLayout) -> (Vec2, Vec2) {
+#[allow(clippy::cast_precision_loss)] // button count is tiny (2-3), far below f32's mantissa
+fn build_option_positions(layout: &DialogLayout, count: usize) -> Vec<Vec2> {
     let panel_bottom = layout.panel_center.y - layout.panel_size.y / 2.0;
     let body_bottom = panel_bottom + DIALOG_PANEL_PADDING;
     let row_y = f32::midpoint(layout.text_top_y, body_bottom);
+    let step = BUILD_OPTION_BUTTON_SIZE.x + BUILDING_BUTTON_GAP;
     let first_x = layout.text_x + BUILD_OPTION_BUTTON_SIZE.x / 2.0;
-    let second_x = first_x + BUILD_OPTION_BUTTON_SIZE.x + BUILDING_BUTTON_GAP;
-    (Vec2::new(first_x, row_y), Vec2::new(second_x, row_y))
+    (0..count)
+        .map(|i| Vec2::new(first_x + step * i as f32, row_y))
+        .collect()
 }
 
 /// A build-option button's label: archetype name plus tier-1 cost/damage/
@@ -1328,7 +1355,8 @@ fn build_option_label(kind: TowerKind) -> String {
     let name = tower_kind_label(kind);
     let cost = kind.place_cost();
     let TowerStats { damage, range } = tower_stats(kind, 1);
-    format!("{name}\n{cost} Emas — dmg {damage}, jangkauan {range}")
+    let poison = poison_stat_line(kind, 1);
+    format!("{name}\n{cost} Emas — dmg {damage}, jangkauan {range}{poison}")
 }
 
 fn spawn_build_option_button(
@@ -1365,14 +1393,20 @@ fn spawn_build_option_button(
 }
 
 /// Draws the build-selection panel for the empty cell just clicked, reusing
-/// [`dialog_layout`]/[`building_button_positions`] like
+/// [`dialog_layout_with_height`]/[`build_option_positions`] like
 /// [`spawn_building_info_panel`] so it lands in the same bottom band — one
 /// button per `TowerKind`. The disabled color is only a preview:
 /// `handle_build_selection_click` still calls `GameState::place_tower`,
-/// which is the single source of truth for affordability.
-fn spawn_build_selection_panel(commands: &mut Commands, emas: u32, windows: &Query<&Window>) {
+/// which is the single source of truth for affordability/rank.
+fn spawn_build_selection_panel(
+    commands: &mut Commands,
+    emas: u32,
+    rank: Rank,
+    windows: &Query<&Window>,
+) {
     let layout = dialog_layout_with_height(window_half_extent(windows), BUILD_SELECTION_PANEL_HEIGHT);
-    let (tombak_center, pemanah_center) = build_option_positions(&layout);
+    let centers = build_option_positions(&layout, 3);
+    let (tombak_center, pemanah_center, sumpitan_center) = (centers[0], centers[1], centers[2]);
 
     commands.spawn((
         Sprite {
@@ -1410,8 +1444,9 @@ fn spawn_build_selection_panel(commands: &mut Commands, emas: u32, windows: &Que
     for (kind, center) in [
         (TowerKind::MenaraTombak, tombak_center),
         (TowerKind::MenaraPemanah, pemanah_center),
+        (TowerKind::MenaraSumpitan, sumpitan_center),
     ] {
-        let color = if emas >= kind.place_cost() {
+        let color = if emas >= kind.place_cost() && rank >= kind.unlock_rank() {
             BUILDING_UPGRADE_COLOR
         } else {
             BUILDING_UPGRADE_DISABLED_COLOR
@@ -1443,7 +1478,7 @@ pub fn sync_build_selection_panel(
     if panel.0.is_none() {
         return;
     }
-    spawn_build_selection_panel(&mut commands, level.state.emas, &windows);
+    spawn_build_selection_panel(&mut commands, level.state.emas, level.state.rank, &windows);
 }
 
 /// Routes a click while the build-selection panel is open: a build-option
