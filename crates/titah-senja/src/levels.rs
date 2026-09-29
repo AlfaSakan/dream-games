@@ -3,7 +3,9 @@
 //! `GameState`-building function per level (ADR-0004-style: level content
 //! is authored data, not hardcoded logic).
 
-use crate::game::{EnemyKind, GameState, GridPosition, Wave, WaveEntry, WavePhase, WiraState};
+use crate::game::{
+    EnemyKind, GameState, GridPosition, Rank, Wave, WaveEntry, WavePhase, WiraState,
+};
 
 /// How many levels Babak I ships. Shared with `progress.rs` so the
 /// level-data table and the save-state array size can't drift apart.
@@ -51,6 +53,9 @@ impl LevelDefinition {
             emas: self.starting_emas,
             nyawa_rakyat: self.starting_nyawa_rakyat,
             max_nyawa_rakyat: self.starting_nyawa_rakyat,
+            // Babak I never grants Rank Kopral+ — later Babak's own
+            // tickets (e.g. #40) are responsible for raising this.
+            rank: Rank::Prajurit,
         }
     }
 }
