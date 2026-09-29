@@ -235,9 +235,10 @@ pub fn sync_tower_range_indicator(
 /// state `advance_game_tick` already populated this tick —
 /// `tower_attack_targets` (`game::GameState::resolve_tower_damage`) and
 /// `wira_attack_targets` (`game::GameState::resolve_wira_attack`) — rather
-/// than re-deriving a range check here, since towers are single-target
-/// (nearest enemy only) and Wira has a cooldown: either re-derived check
-/// could show a projectile for a hit that didn't actually happen. Purely
+/// than re-deriving a range check here, since a tower's hits depend on its
+/// archetype (nearest enemy only, plus a splash radius around it for
+/// `TowerKind::MenaraLantaka`) and Wira has a cooldown: either re-derived
+/// check could show a projectile for a hit that didn't happen. Purely
 /// cosmetic: it never touches `Level`, so it can't affect damage timing or
 /// balance. Doesn't follow the despawn-everything-and-respawn idiom other
 /// sync systems here use — each projectile is an independent, short-lived

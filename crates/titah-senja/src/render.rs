@@ -48,6 +48,7 @@ const PATH_COLOR: Color = Color::srgb(0.55, 0.42, 0.24);
 const TOMBAK_COLOR: Color = Color::srgb(0.85, 0.35, 0.25);
 const PEMANAH_COLOR: Color = Color::srgb(0.35, 0.6, 0.9);
 const SUMPITAN_COLOR: Color = Color::srgb(0.45, 0.75, 0.3);
+const LANTAKA_COLOR: Color = Color::srgb(0.9, 0.7, 0.2);
 const PERAMPOK_COLOR: Color = Color::srgb(0.7, 0.15, 0.6);
 const PEMANAH_ENEMY_COLOR: Color = Color::srgb(0.9, 0.75, 0.2);
 const PRAJURIT_RIVAL_COLOR: Color = Color::srgb(0.6, 0.6, 0.65);
@@ -213,6 +214,7 @@ pub(crate) fn tower_color(kind: TowerKind) -> Color {
         TowerKind::MenaraTombak => TOMBAK_COLOR,
         TowerKind::MenaraPemanah => PEMANAH_COLOR,
         TowerKind::MenaraSumpitan => SUMPITAN_COLOR,
+        TowerKind::MenaraLantaka => LANTAKA_COLOR,
     }
 }
 
@@ -613,5 +615,6 @@ pub(crate) fn tower_kind_label(kind: TowerKind) -> &'static str {
         TowerKind::MenaraTombak => "Menara Tombak",
         TowerKind::MenaraPemanah => "Menara Pemanah",
         TowerKind::MenaraSumpitan => "Menara Sumpitan",
+        TowerKind::MenaraLantaka => "Menara Lantaka",
     }
 }

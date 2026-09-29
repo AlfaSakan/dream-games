@@ -59,6 +59,10 @@ pub enum TowerKind {
     /// poison damage-over-time on top of its instant hit, rather than
     /// relying on instant damage alone.
     MenaraSumpitan,
+    /// Rank Kopral's `AoE`/splash Tower Archetype (#33): damages every enemy
+    /// within a splash radius of its primary target, not just the primary
+    /// target.
+    MenaraLantaka,
 }
 
 /// The highest tier a tower can be upgraded to (`CONTEXT.md`: every Tower
@@ -85,6 +89,7 @@ impl TowerKind {
             Self::MenaraTombak => 20,
             Self::MenaraPemanah => 30,
             Self::MenaraSumpitan => 25,
+            Self::MenaraLantaka => 35,
         }
     }
 
@@ -98,6 +103,10 @@ impl TowerKind {
             // Low: MenaraSumpitan's power is meant to come from its poison
             // DoT (see `poison_magnitude`), not its instant hit.
             Self::MenaraSumpitan => 2,
+            // Moderate: MenaraLantaka's power is meant to come from how many
+            // enemies its splash reaches (see `splash_radius`), not from a
+            // big per-hit number.
+            Self::MenaraLantaka => 4,
         }
     }
 
@@ -108,7 +117,7 @@ impl TowerKind {
     pub fn range(self) -> u32 {
         match self {
             Self::MenaraTombak => 1,
-            Self::MenaraPemanah | Self::MenaraSumpitan => 3,
+            Self::MenaraPemanah | Self::MenaraSumpitan | Self::MenaraLantaka => 3,
         }
     }
 
@@ -119,7 +128,7 @@ impl TowerKind {
     pub fn unlock_rank(self) -> Rank {
         match self {
             Self::MenaraTombak | Self::MenaraPemanah => Rank::Prajurit,
-            Self::MenaraSumpitan => Rank::Kopral,
+            Self::MenaraSumpitan | Self::MenaraLantaka => Rank::Kopral,
         }
     }
 
@@ -134,12 +143,24 @@ impl TowerKind {
         const BASE_POISON_MAGNITUDE: u32 = 4;
 
         match self {
-            Self::MenaraTombak | Self::MenaraPemanah => None,
+            Self::MenaraTombak | Self::MenaraPemanah | Self::MenaraLantaka => None,
             Self::MenaraSumpitan => {
                 let tier = tier.clamp(1, MAX_TOWER_TIER);
                 let damage_halves = u32::from(tier) + 1;
                 Some(BASE_POISON_MAGNITUDE * damage_halves / 2)
             }
+        }
+    }
+
+    /// Splash radius (Chebyshev distance) a tier-`tier` tower of this
+    /// archetype damages around its primary target, or `None` for
+    /// archetypes without splash. Flat placeholder — balancing is out of
+    /// scope for this ticket (see [`TowerKind::place_cost`]).
+    #[must_use]
+    pub fn splash_radius(self, _tier: u8) -> Option<u32> {
+        match self {
+            Self::MenaraTombak | Self::MenaraPemanah | Self::MenaraSumpitan => None,
+            Self::MenaraLantaka => Some(1),
         }
     }
 
@@ -170,6 +191,10 @@ impl TowerKind {
             Self::MenaraSumpitan => {
                 "Menara racun: damage instan kecil, tapi menambahkan racun yang terus \
                  melukai musuh selama beberapa giliran."
+            }
+            Self::MenaraLantaka => {
+                "Menara ledakan: damage sedang, tapi melukai semua musuh di sekitar \
+                 target utama."
             }
         }
     }
@@ -514,8 +539,9 @@ pub struct GameState {
     /// most recent `advance_tick` call (see
     /// [`GameState::resolve_tower_damage`]), empty otherwise. Same purpose
     /// as [`GameState::wira_attack_targets`]: a hand-off to
-    /// `sync::spawn_attack_projectiles` so it draws exactly the hit that
-    /// happened (single-target, since `resolve_tower_damage`) instead of
+    /// `sync::spawn_attack_projectiles` so it draws exactly the hits that
+    /// happened — a splash tower's primary target plus everything its
+    /// splash caught, several entries for one tower — instead of
     /// re-deriving "every enemy in range" itself.
     pub tower_attack_targets: Vec<(GridPosition, u32)>,
     /// Level-authored wave sequence (ADR-0004-style: level data, not
@@ -859,34 +885,60 @@ impl GameState {
         self.nyawa_rakyat = self.nyawa_rakyat.saturating_sub(nyawa_lost);
     }
 
-    /// Applies each tower's damage to the single nearest enemy within its
-    /// [`tower_stats`] range (Chebyshev distance), once per tower per tick —
-    /// single-target, not `AoE`. Ties (equal distance) resolve to whichever
-    /// enemy comes first in `self.enemies`. A hit from a poison-applying
-    /// tower (e.g. [`TowerKind::MenaraSumpitan`], see
-    /// [`TowerKind::poison_magnitude`]) also refreshes that same enemy's
-    /// [`PoisonStatus`] outright — replacing any existing one, not stacking
-    /// with it — alongside its instant damage.
-    /// [`GameState::tower_attack_targets`] records who was just hit, purely
-    /// for `sync::spawn_attack_projectiles`'s visual feedback.
+    /// Resolves each tower's one attack per tick in two phases. First the
+    /// primary hit: the single nearest enemy within the tower's
+    /// [`tower_stats`] range (Chebyshev distance) takes `stats.damage`, with
+    /// ties (equal distance) resolving to whichever enemy comes first in
+    /// `self.enemies`. A hit from a poison-applying tower (e.g.
+    /// [`TowerKind::MenaraSumpitan`], see [`TowerKind::poison_magnitude`])
+    /// also refreshes that same enemy's [`PoisonStatus`] outright —
+    /// replacing any existing one, not stacking with it.
+    ///
+    /// Then, for splash archetypes (e.g. [`TowerKind::MenaraLantaka`], see
+    /// [`TowerKind::splash_radius`]), the same `stats.damage` — no falloff —
+    /// also lands on every *other* enemy within that radius of the primary
+    /// target's cell, measured from the target, not the tower. Splash never
+    /// applies poison: no archetype has both.
+    ///
+    /// [`GameState::tower_attack_targets`] records every enemy just hit (one
+    /// entry per hit, so a splash tower contributes several in a tick),
+    /// purely for `sync::spawn_attack_projectiles`'s visual feedback.
     fn resolve_tower_damage(&mut self) {
         self.tower_attack_targets.clear();
         for tower in &self.towers {
             let stats = tower_stats(tower.kind, tower.tier);
+            let damage = i32::try_from(stats.damage).unwrap_or(i32::MAX);
             let range = i32::try_from(stats.range).unwrap_or(i32::MAX);
             let nearest = self
                 .enemies
                 .iter_mut()
                 .filter(|enemy| chebyshev_distance(tower.position, enemy.position) <= range)
                 .min_by_key(|enemy| chebyshev_distance(tower.position, enemy.position));
-            if let Some(enemy) = nearest {
-                enemy.hp -= i32::try_from(stats.damage).unwrap_or(i32::MAX);
-                if let Some(magnitude) = tower.kind.poison_magnitude(tower.tier) {
-                    enemy.poison = Some(PoisonStatus {
-                        magnitude: i32::try_from(magnitude).unwrap_or(i32::MAX),
-                        remaining_ticks: POISON_DURATION_TICKS,
-                    });
+            let Some(enemy) = nearest else {
+                continue;
+            };
+            enemy.hp -= damage;
+            if let Some(magnitude) = tower.kind.poison_magnitude(tower.tier) {
+                enemy.poison = Some(PoisonStatus {
+                    magnitude: i32::try_from(magnitude).unwrap_or(i32::MAX),
+                    remaining_ticks: POISON_DURATION_TICKS,
+                });
+            }
+            let primary_id = enemy.id;
+            let primary_position = enemy.position;
+            self.tower_attack_targets.push((tower.position, primary_id));
+
+            let Some(radius) = tower.kind.splash_radius(tower.tier) else {
+                continue;
+            };
+            let radius = i32::try_from(radius).unwrap_or(i32::MAX);
+            for enemy in &mut self.enemies {
+                if enemy.id == primary_id
+                    || chebyshev_distance(primary_position, enemy.position) > radius
+                {
+                    continue;
                 }
+                enemy.hp -= damage;
                 self.tower_attack_targets.push((tower.position, enemy.id));
             }
         }
@@ -1153,6 +1205,112 @@ mod tests {
         assert_eq!(
             state.tower_at(position).unwrap().kind,
             TowerKind::MenaraSumpitan
+        );
+    }
+
+    #[test]
+    fn place_tower_accepts_menara_lantaka_once_rank_kopral_is_reached() {
+        let mut state = minimal_state();
+        state.emas = 100;
+        state.rank = Rank::Kopral;
+
+        let position = GridPosition { x: 1, y: 0 };
+        assert_eq!(
+            state.place_tower(position, TowerKind::MenaraLantaka),
+            Ok(())
+        );
+        assert_eq!(
+            state.tower_at(position).unwrap().kind,
+            TowerKind::MenaraLantaka
+        );
+    }
+
+    #[test]
+    fn menara_lantaka_walks_through_exactly_three_tiers_and_sells_for_partial_refund() {
+        let mut state = minimal_state();
+        state.emas = 200;
+        state.rank = Rank::Kopral;
+        let position = GridPosition { x: 0, y: 0 };
+        state
+            .place_tower(position, TowerKind::MenaraLantaka)
+            .expect("placement on an open cell should succeed");
+        assert_eq!(state.emas, 165);
+
+        // tier 1 -> 2 costs base_place_cost * 1 == 35
+        assert_eq!(state.upgrade_tower(position), Ok(2));
+        assert_eq!(state.emas, 130);
+        // tier 2 -> 3 costs base_place_cost * 2 == 70
+        assert_eq!(state.upgrade_tower(position), Ok(3));
+        assert_eq!(state.emas, 60);
+        assert_eq!(
+            state.upgrade_tower(position),
+            Err(TowerActionError::AlreadyMaxTier)
+        );
+
+        // 50% of the 35 + 35 + 70 = 140 Emas spent on this tower.
+        assert_eq!(state.sell_tower(position), Ok(70));
+        assert_eq!(state.emas, 130);
+        assert!(state.towers.is_empty());
+    }
+
+    #[test]
+    fn menara_lantaka_splash_hits_every_enemy_within_radius_and_excludes_enemies_outside() {
+        let mut state = minimal_state();
+        state.emas = 100;
+        state.rank = Rank::Kopral;
+        // Out of Wira's `WIRA_ATTACK_RANGE` so his automatic attack doesn't
+        // add unrelated damage — this test is only about tower splash.
+        state.wira.position = GridPosition { x: -10, y: -10 };
+        let tower_position = GridPosition { x: 0, y: 0 };
+        state
+            .place_tower(tower_position, TowerKind::MenaraLantaka)
+            .expect("placement on an open cell should succeed");
+        // Primary target: nearest to the tower (Chebyshev distance 1).
+        state.enemies.push(EnemyUnit {
+            id: 1,
+            kind: EnemyKind::PerampokBayangan,
+            hp: 30,
+            position: GridPosition { x: 1, y: 1 },
+            path_index: 1,
+            progress: 0.0,
+            poison: None,
+        });
+        // Distance 1 from the *primary target*, so inside its splash radius.
+        state.enemies.push(EnemyUnit {
+            id: 2,
+            kind: EnemyKind::PerampokBayangan,
+            hp: 30,
+            position: GridPosition { x: 2, y: 1 },
+            path_index: 2,
+            progress: 0.0,
+            poison: None,
+        });
+        // Distance 2 from the primary target: in the tower's range, but
+        // outside the splash radius.
+        state.enemies.push(EnemyUnit {
+            id: 3,
+            kind: EnemyKind::PerampokBayangan,
+            hp: 30,
+            position: GridPosition { x: 3, y: 1 },
+            path_index: 2,
+            progress: 0.0,
+            poison: None,
+        });
+
+        state.advance_tick(0.0);
+
+        let damage = i32::try_from(tower_stats(TowerKind::MenaraLantaka, 1).damage).unwrap();
+        assert_eq!(state.enemies[0].hp, 30 - damage);
+        assert_eq!(state.enemies[1].hp, 30 - damage);
+        assert_eq!(state.enemies[2].hp, 30);
+        // Splash never applies poison — no archetype has both.
+        assert!(state.enemies.iter().all(|enemy| enemy.poison.is_none()));
+        // One `tower_attack_targets` entry per enemy actually hit, all from
+        // the same tower cell, so `sync::spawn_attack_projectiles` draws a
+        // projectile for each.
+        assert_eq!(
+            state.tower_attack_targets,
+            vec![(tower_position, 1), (tower_position, 2)]
         );
     }
 
