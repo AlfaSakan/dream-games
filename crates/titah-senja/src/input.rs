@@ -5,8 +5,7 @@
 
 use bevy::prelude::*;
 
-use crate::components::{BuildingInfoPanel, Level, SelectedTowerKind, WiraSelected};
-use crate::game::TowerKind;
+use crate::components::{BuildingInfoPanel, BuildingSelectionPanel, Level, WiraSelected};
 use crate::render::world_to_cell;
 
 /// Advances the simulation by one fixed tick. Runs in `FixedUpdate`, not
@@ -38,17 +37,6 @@ pub fn trigger_wave_early(keys: Res<ButtonInput<KeyCode>>, mut level: ResMut<Lev
     }
 }
 
-/// Number keys pick which Tower Archetype the next click places. A minimal
-/// stand-in for the real tower panel UI, which is a later ticket.
-#[allow(clippy::needless_pass_by_value)] // Bevy systems require Res<T> by value, not &Res<T>
-pub fn select_tower_kind(keys: Res<ButtonInput<KeyCode>>, mut selected: ResMut<SelectedTowerKind>) {
-    if keys.just_pressed(KeyCode::Digit1) {
-        selected.kind = TowerKind::MenaraTombak;
-    } else if keys.just_pressed(KeyCode::Digit2) {
-        selected.kind = TowerKind::MenaraPemanah;
-    }
-}
-
 /// `W` selects Wira for a move (the next left click on an open cell will
 /// relocate him); pressing it again cancels the selection. A minimal
 /// stand-in for clicking-and-dragging a unit icon.
@@ -75,6 +63,14 @@ pub fn reset_building_info_panel(mut panel: ResMut<BuildingInfoPanel>) {
     panel.0 = None;
 }
 
+/// `OnEnter(AppState::Playing)`: closes any build-selection panel left open
+/// when the previous playthrough ended, mirroring
+/// `reset_building_info_panel`'s reasoning — a fresh level shouldn't start
+/// with a stale panel eating the first grid click.
+pub fn reset_build_selection_panel(mut panel: ResMut<BuildingSelectionPanel>) {
+    panel.0 = None;
+}
+
 /// `F` triggers Wira's active skill at his current position, mirroring
 /// `trigger_wave_early`'s `bypass_change_detection` pattern: `use_wira_skill`
 /// can `Err` (while on cooldown) without mutating state, so `Level` is only
@@ -94,13 +90,15 @@ pub fn trigger_wira_skill(keys: Res<ButtonInput<KeyCode>>, mut level: ResMut<Lev
     }
 }
 
-/// Left click on an empty cell places the selected archetype, left click on
-/// an existing tower opens its info panel (see
-/// `screens::handle_building_info_click`, which owns the upgrade itself), and
-/// shift + left click sells it — unless Wira is currently selected (via
-/// `select_wira`) or the click lands on Wira's own cell, in which case it
-/// moves or selects him instead (see the Wira branches below, which take
-/// precedence over tower actions).
+/// Left click on an empty, buildable cell opens the build-selection panel
+/// (see `screens::handle_build_selection_click`, which owns the actual
+/// `place_tower` call once an archetype is picked), left click on an
+/// existing tower opens its info panel (see
+/// `screens::handle_building_info_click`, which owns the upgrade/sell
+/// themselves), and shift + left click sells it directly — unless Wira is
+/// currently selected (via `select_wira`) or the click lands on Wira's own
+/// cell, in which case it moves or selects him instead (see the Wira
+/// branches below, which take precedence over tower actions).
 #[allow(clippy::needless_pass_by_value)] // Bevy systems require Res<T> by value, not &Res<T>
 #[allow(clippy::too_many_arguments)] // Bevy systems take one param per resource/query, not a struct
 pub fn handle_grid_click(
@@ -108,19 +106,22 @@ pub fn handle_grid_click(
     keys: Res<ButtonInput<KeyCode>>,
     windows: Query<&Window>,
     cameras: Query<(&Camera, &GlobalTransform)>,
-    selected: Res<SelectedTowerKind>,
     mut wira_selected: ResMut<WiraSelected>,
     mut panel: ResMut<BuildingInfoPanel>,
+    mut selection_panel: ResMut<BuildingSelectionPanel>,
     mut level: ResMut<Level>,
 ) {
     if !buttons.just_pressed(MouseButton::Left) {
         return;
     }
-    // While a building info panel is open it owns every click:
-    // `handle_building_info_click` (which runs first) has already routed this
-    // one to a panel button or to closing the panel, so letting it fall
-    // through here would also place/sell a tower under the panel.
-    if panel.0.is_some() {
+    // While either building panel is open it owns every click:
+    // `handle_building_info_click`/`handle_build_selection_click` (which run
+    // first) have already routed this one to a panel button or to closing
+    // the panel, so letting it fall through here would also place/sell a
+    // tower under the panel. The two panels share the same bottom band and
+    // are kept mutually exclusive by construction (see `BuildingInfoPanel`'s
+    // doc comment), so at most one of these is ever `Some` at a time.
+    if panel.0.is_some() || selection_panel.0.is_some() {
         return;
     }
     let Ok(window) = windows.single() else {
@@ -175,25 +176,34 @@ pub fn handle_grid_click(
     }
 
     // Every rejection leaves `GameState` untouched, so a rejected click needs
-    // no undo here — the unchanged grid/HUD *is* the feedback. Surfacing the
-    // `TowerActionError` to the player belongs with the real tower panel UI.
+    // no undo here — the unchanged grid/HUD *is* the feedback.
     //
-    // `bypass_change_detection` matters here: calling any of the three core
-    // functions through a plain `&mut` trips `ResMut`'s `DerefMut` and marks
-    // `Level` changed even when the call returns `Err` and mutates nothing,
-    // which would make `sync_towers`/`sync_hud` rebuild on every no-op click.
-    // We mark it changed ourselves, only on an actual mutation.
-    let state = &mut level.bypass_change_detection().state;
-    let mutated = if selling {
+    // `bypass_change_detection` matters here: calling `sell_tower` through a
+    // plain `&mut` trips `ResMut`'s `DerefMut` and marks `Level` changed even
+    // when the call returns `Err` and mutates nothing, which would make
+    // `sync_towers`/`sync_hud` rebuild on every no-op click. We mark it
+    // changed ourselves, only on an actual mutation.
+    if selling {
         // Shift+click only makes sense on an existing tower; on an empty
         // cell there is nothing to sell, so it's a no-op rather than
-        // falling through to placement.
-        occupied && state.sell_tower(cell).is_ok()
-    } else {
-        state.place_tower(cell, selected.kind).is_ok()
-    };
+        // falling through to opening the build panel.
+        let mutated = occupied && level.bypass_change_detection().state.sell_tower(cell).is_ok();
+        if mutated {
+            level.set_changed();
+        }
+        return;
+    }
 
-    if mutated {
-        level.set_changed();
+    // A left click on an empty, buildable cell opens the build-selection
+    // panel instead of placing a tower outright —
+    // `screens::handle_build_selection_click` performs the actual
+    // `place_tower` once the player picks an archetype, then auto-focuses
+    // the result by opening `BuildingInfoPanel` on the same click. Opening a
+    // panel is pure UI state, so `Level` stays unchanged. A path cell is
+    // excluded here (rather than left to `place_tower`'s own rejection) so
+    // clicking one doesn't pop up a panel offering an archetype that can
+    // never actually be placed there.
+    if !level.state.is_path_cell(cell) {
+        selection_panel.0 = Some(cell);
     }
 }

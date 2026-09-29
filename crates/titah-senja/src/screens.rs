@@ -11,13 +11,17 @@ use bevy::text::TextBounds;
 use bevy::window::WindowResized;
 
 use crate::components::{
-    AppState, BuildingCloseButton, BuildingInfoPanel, BuildingInfoUi, BuildingUpgradeButton,
-    ClickableSize, CurrentLevel, DialogLineText, DialogNameplateBorder, DialogNameplateFill,
-    DialogPanelBorder, DialogPanelFill, DialogPortrait, DialogPromptText, DialogSpeakerText,
-    DialogUi, EndScreenUi, Level, LevelSelectUi, PlayingUi, Progress,
+    AppState, BuildOptionButton, BuildSelectionUi, BuildingInfoPanel, BuildingInfoUi,
+    BuildingSelectionPanel, BuildingSellButton, BuildingUpgradeButton, ClickableSize, CurrentLevel,
+    DialogLineText, DialogNameplateBorder, DialogNameplateFill, DialogPanelBorder, DialogPanelFill,
+    DialogPortrait, DialogPromptText, DialogSpeakerText, DialogUi, EndScreenUi,
+    HoveredBuildOption, Level, LevelSelectUi, PlayingUi, Progress,
 };
 use crate::dialog::{DialogOutcome, PendingDialog, recruitment_dialog, resolution_dialog};
-use crate::game::{LevelOutcome, MAX_TOWER_TIER, PlacedTower, tower_stats};
+use crate::game::{
+    LevelOutcome, MAX_TOWER_TIER, PlacedTower, SELL_REFUND_PERCENT, TowerKind, TowerStats,
+    tower_stats,
+};
 use crate::levels::{BABAK_I_LEVEL_COUNT, babak_1_levels};
 use crate::progress;
 use crate::render::{tower_kind_label, window_half_extent};
@@ -870,9 +874,10 @@ pub fn despawn_dialog_screen(mut commands: Commands, query: Query<Entity, With<D
     }
 }
 
-/// Size of the building info panel's Upgrade/Tutup buttons. Smaller than
-/// `BUTTON_SIZE` because two of them stack inside the panel's fixed
-/// `DIALOG_PANEL_HEIGHT` rather than owning a whole screen.
+/// Size of the building info panel's Upgrade/Jual buttons (and the
+/// build-selection panel's archetype buttons, which reuse the same size).
+/// Smaller than `BUTTON_SIZE` because two of them stack inside the panel's
+/// fixed `DIALOG_PANEL_HEIGHT` rather than owning a whole screen.
 const BUILDING_BUTTON_SIZE: Vec2 = Vec2::new(200.0, 52.0);
 const BUILDING_BUTTON_GAP: f32 = 12.0;
 const BUILDING_BUTTON_FONT_SIZE: f32 = 20.0;
@@ -881,6 +886,9 @@ const BUILDING_UPGRADE_COLOR: Color = Color::srgb(0.25, 0.5, 0.3);
 /// can't afford the next tier — the button is still drawn (so the panel's
 /// layout doesn't jump) but clicking it is a no-op `upgrade_tower` rejection.
 const BUILDING_UPGRADE_DISABLED_COLOR: Color = Color::srgb(0.28, 0.28, 0.3);
+/// The building info panel's "Jual" (sell) button color — a distinct muted
+/// red/brown so it doesn't read as another shade of the upgrade button.
+const SELL_BUTTON_COLOR: Color = Color::srgb(0.55, 0.25, 0.2);
 
 /// Where the info panel's two buttons sit inside a panel laid out by
 /// [`dialog_layout`]: stacked against its right edge, vertically centered.
@@ -956,7 +964,7 @@ fn spawn_building_info_panel(
     windows: &Query<&Window>,
 ) {
     let layout = dialog_layout(window_half_extent(windows));
-    let (upgrade_center, close_center) = building_button_positions(&layout);
+    let (upgrade_center, sell_center) = building_button_positions(&layout);
     // The stats body stops short of the button column so long lines can't
     // wrap underneath the buttons.
     let text_wrap_width =
@@ -1021,12 +1029,13 @@ fn spawn_building_info_panel(
         upgrade_center,
         BuildingUpgradeButton,
     );
+    let refund = tower.emas_spent * SELL_REFUND_PERCENT / 100;
     spawn_building_button(
         commands,
-        "Tutup",
-        END_BUTTON_COLOR,
-        close_center,
-        BuildingCloseButton,
+        &format!("Jual (+{refund} Emas)"),
+        SELL_BUTTON_COLOR,
+        sell_center,
+        BuildingSellButton,
     );
 }
 
@@ -1063,9 +1072,10 @@ pub fn sync_building_info_panel(
 
 /// Routes a click while the building info panel is open: Naikkan Tingkat
 /// buys the next tier (the panel stays open so the player sees the new
-/// numbers), Tutup or a click anywhere outside the panel closes it. Runs
-/// before `input::handle_grid_click`, whose panel guard keeps the same click
-/// from also hitting the grid underneath.
+/// numbers), Jual sells the tower and closes the panel (there is no longer a
+/// tower to describe), and a click anywhere outside the panel closes it
+/// without selling. Runs before `input::handle_grid_click`, whose panel
+/// guard keeps the same click from also hitting the grid underneath.
 #[allow(clippy::needless_pass_by_value)] // Bevy systems require Res<T> by value, not &Res<T>
 #[allow(clippy::too_many_arguments)] // Bevy systems take one param per resource/query, not a struct
 pub fn handle_building_info_click(
@@ -1073,7 +1083,7 @@ pub fn handle_building_info_click(
     windows: Query<&Window>,
     cameras: Query<(&Camera, &GlobalTransform)>,
     upgrade_buttons: Query<(&Transform, &ClickableSize), With<BuildingUpgradeButton>>,
-    close_buttons: Query<(&Transform, &ClickableSize), With<BuildingCloseButton>>,
+    sell_buttons: Query<(&Transform, &ClickableSize), With<BuildingSellButton>>,
     mut panel: ResMut<BuildingInfoPanel>,
     mut level: ResMut<Level>,
 ) {
@@ -1100,14 +1110,242 @@ pub fn handle_building_info_click(
             return;
         }
     }
-    for (transform, size) in &close_buttons {
+    for (transform, size) in &sell_buttons {
         if rect_contains(transform.translation.truncate(), size.0, point) {
-            panel.0 = None;
+            let sold = level
+                .bypass_change_detection()
+                .state
+                .sell_tower(cell)
+                .is_ok();
+            if sold {
+                level.set_changed();
+                panel.0 = None;
+            }
             return;
         }
     }
     let layout = dialog_layout(window_half_extent(&windows));
     if !rect_contains(layout.panel_center, layout.panel_size, point) {
         panel.0 = None;
+    }
+}
+
+/// A build-option button's label: archetype name plus tier-1 cost/damage/
+/// range, in the same vocabulary as [`building_info_text`] and the HUD line
+/// it replaces.
+fn build_option_label(kind: TowerKind) -> String {
+    let name = tower_kind_label(kind);
+    let cost = kind.place_cost();
+    let TowerStats { damage, range } = tower_stats(kind, 1);
+    format!("{name}\n{cost} Emas — dmg {damage}, jangkauan {range}")
+}
+
+fn spawn_build_option_button(
+    commands: &mut Commands,
+    label: &str,
+    color: Color,
+    center: Vec2,
+    kind: TowerKind,
+) {
+    commands.spawn((
+        Sprite {
+            color,
+            custom_size: Some(BUILDING_BUTTON_SIZE),
+            ..default()
+        },
+        Transform::from_translation(center.extend(1.0)),
+        BuildSelectionUi,
+        PlayingUi,
+        ClickableSize(BUILDING_BUTTON_SIZE),
+        BuildOptionButton(kind),
+    ));
+    commands.spawn((
+        Text2d::new(label),
+        TextFont {
+            font_size: BUILDING_BUTTON_FONT_SIZE,
+            ..default()
+        },
+        TextColor(Color::WHITE),
+        Transform::from_translation(center.extend(1.1)),
+        BuildSelectionUi,
+        PlayingUi,
+    ));
+}
+
+/// Draws the build-selection panel for the empty cell just clicked, reusing
+/// [`dialog_layout`]/[`building_button_positions`] like
+/// [`spawn_building_info_panel`] so it lands in the same bottom band — one
+/// button per `TowerKind`. The disabled color is only a preview:
+/// `handle_build_selection_click` still calls `GameState::place_tower`,
+/// which is the single source of truth for affordability.
+fn spawn_build_selection_panel(commands: &mut Commands, emas: u32, windows: &Query<&Window>) {
+    let layout = dialog_layout(window_half_extent(windows));
+    let (tombak_center, pemanah_center) = building_button_positions(&layout);
+
+    commands.spawn((
+        Sprite {
+            color: DIALOG_PANEL_BORDER_COLOR,
+            custom_size: Some(layout.panel_size + Vec2::splat(2.0 * DIALOG_BORDER_WIDTH)),
+            ..default()
+        },
+        Transform::from_translation(layout.panel_center.extend(0.2)),
+        BuildSelectionUi,
+        PlayingUi,
+    ));
+    commands.spawn((
+        Sprite {
+            color: DIALOG_PANEL_FILL_COLOR,
+            custom_size: Some(layout.panel_size),
+            ..default()
+        },
+        Transform::from_translation(layout.panel_center.extend(0.3)),
+        BuildSelectionUi,
+        PlayingUi,
+    ));
+    commands.spawn((
+        Text2d::new("Pilih Bangunan"),
+        TextFont {
+            font_size: 24.0,
+            ..default()
+        },
+        TextColor(Color::WHITE),
+        Anchor::TopLeft,
+        Transform::from_xyz(layout.name_anchor_x, layout.name_top_y, 1.0),
+        BuildSelectionUi,
+        PlayingUi,
+    ));
+
+    for (kind, center) in [
+        (TowerKind::MenaraTombak, tombak_center),
+        (TowerKind::MenaraPemanah, pemanah_center),
+    ] {
+        let color = if emas >= kind.place_cost() {
+            BUILDING_UPGRADE_COLOR
+        } else {
+            BUILDING_UPGRADE_DISABLED_COLOR
+        };
+        spawn_build_option_button(commands, &build_option_label(kind), color, center, kind);
+    }
+}
+
+/// Rebuilds the build-selection panel whenever it opens, closes, the window
+/// resizes, or `Level` changes (Emas changing can flip a button's
+/// afford-preview color). Mirrors `sync_building_info_panel`'s
+/// despawn-everything-and-respawn idiom.
+#[allow(clippy::needless_pass_by_value)] // Bevy systems require Res<T> by value, not &Res<T>
+pub fn sync_build_selection_panel(
+    mut commands: Commands,
+    mut resize_events: EventReader<WindowResized>,
+    panel: Res<BuildingSelectionPanel>,
+    level: Res<Level>,
+    windows: Query<&Window>,
+    existing: Query<Entity, With<BuildSelectionUi>>,
+) {
+    let resized = resize_events.read().next().is_some();
+    if !resized && !panel.is_changed() && !level.is_changed() {
+        return;
+    }
+    for entity in &existing {
+        commands.entity(entity).despawn();
+    }
+    if panel.0.is_none() {
+        return;
+    }
+    spawn_build_selection_panel(&mut commands, level.state.emas, &windows);
+}
+
+/// Routes a click while the build-selection panel is open: a build-option
+/// button attempts `GameState::place_tower` for that archetype on the
+/// pending cell — success closes this panel and opens `BuildingInfoPanel` on
+/// the same cell, auto-focusing the tower just placed (a rejection, e.g. not
+/// enough Emas, leaves both panels' state untouched so the player can pick
+/// again); a click anywhere outside the panel closes it without building,
+/// mirroring `handle_building_info_click`'s outside-click-closes fallback.
+/// Runs before `input::handle_grid_click`, whose panel guard keeps the same
+/// click from also hitting the grid underneath.
+#[allow(clippy::needless_pass_by_value)] // Bevy systems require Res<T> by value, not &Res<T>
+#[allow(clippy::too_many_arguments)] // Bevy systems take one param per resource/query, not a struct
+pub fn handle_build_selection_click(
+    mouse: Res<ButtonInput<MouseButton>>,
+    windows: Query<&Window>,
+    cameras: Query<(&Camera, &GlobalTransform)>,
+    buttons: Query<(&Transform, &ClickableSize, &BuildOptionButton)>,
+    mut panel: ResMut<BuildingSelectionPanel>,
+    mut info_panel: ResMut<BuildingInfoPanel>,
+    mut level: ResMut<Level>,
+) {
+    let Some(cell) = panel.0 else {
+        return;
+    };
+    let Some(point) = click_world_position(&mouse, &windows, &cameras) else {
+        return;
+    };
+    for (transform, size, option) in &buttons {
+        if rect_contains(transform.translation.truncate(), size.0, point) {
+            // Same `bypass_change_detection` reasoning as
+            // `input::handle_grid_click`: a rejected placement (unaffordable)
+            // mutates nothing, so it must not mark `Level` changed.
+            let placed = level
+                .bypass_change_detection()
+                .state
+                .place_tower(cell, option.0)
+                .is_ok();
+            if placed {
+                level.set_changed();
+                panel.0 = None;
+                info_panel.0 = Some(cell);
+            }
+            return;
+        }
+    }
+    let layout = dialog_layout(window_half_extent(&windows));
+    if !rect_contains(layout.panel_center, layout.panel_size, point) {
+        panel.0 = None;
+    }
+}
+
+/// Tracks which build-selection button the cursor is currently over, with no
+/// click required — `sync::sync_tower_range_indicator` reads this to preview
+/// an archetype's range before the player commits to building it. Only does
+/// anything while `BuildingSelectionPanel` is open; clears back to `None`
+/// once it closes (or the cursor leaves the window) so a stale hover can't
+/// leak into the next time the panel opens.
+#[allow(clippy::needless_pass_by_value)] // Bevy systems require Res<T> by value, not &Res<T>
+pub fn track_build_option_hover(
+    windows: Query<&Window>,
+    cameras: Query<(&Camera, &GlobalTransform)>,
+    panel: Res<BuildingSelectionPanel>,
+    buttons: Query<(&Transform, &ClickableSize, &BuildOptionButton)>,
+    mut hovered: ResMut<HoveredBuildOption>,
+) {
+    if panel.0.is_none() {
+        if hovered.0.is_some() {
+            hovered.0 = None;
+        }
+        return;
+    }
+    let Ok(window) = windows.single() else {
+        return;
+    };
+    let Some(cursor) = window.cursor_position() else {
+        if hovered.0.is_some() {
+            hovered.0 = None;
+        }
+        return;
+    };
+    let Ok((camera, camera_transform)) = cameras.single() else {
+        return;
+    };
+    let Ok(point) = camera.viewport_to_world_2d(camera_transform, cursor) else {
+        return;
+    };
+
+    let new_hover = buttons
+        .iter()
+        .find(|(transform, size, _)| rect_contains(transform.translation.truncate(), size.0, point))
+        .map(|(_, _, option)| option.0);
+
+    if hovered.0 != new_hover {
+        hovered.0 = new_hover;
     }
 }

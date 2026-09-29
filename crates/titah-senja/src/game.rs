@@ -16,8 +16,10 @@ pub struct GridPosition {
 /// Chebyshev (grid) distance between `a` and `b`: the number of grid steps
 /// (including diagonals) to get from one to the other. Shared by every
 /// range check in this file (tower attack range, Wira's skill range) so
-/// range semantics can't drift between them.
-fn chebyshev_distance(a: GridPosition, b: GridPosition) -> i32 {
+/// range semantics can't drift between them. `pub(crate)` so the Bevy layer
+/// can reuse the exact same semantics for the tower range indicator and
+/// attack-projectile triggering, instead of duplicating the formula.
+pub(crate) fn chebyshev_distance(a: GridPosition, b: GridPosition) -> i32 {
     (a.x - b.x).abs().max((a.y - b.y).abs())
 }
 

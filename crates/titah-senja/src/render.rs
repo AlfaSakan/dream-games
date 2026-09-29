@@ -5,11 +5,11 @@ use bevy::text::TextBounds;
 
 use crate::components::{
     EnemySprite, GateTile, GridTile, Level, NyawaRakyatBar, NyawaRakyatBarFill, PlayingUi,
-    ResourceHud, SelectedTowerKind, TowerSprite, WiraSprite,
+    Projectile, ProjectileSprite, ResourceHud, TowerRangeIndicator, TowerSprite, WiraSprite,
 };
 use crate::game::{
     EARLY_WAVE_BONUS_EMAS, EnemyKind, EnemyUnit, GameState, GridPosition, MAX_TOWER_TIER,
-    PlacedTower, TowerKind, TowerStats, WavePhase, tower_stats,
+    PlacedTower, TowerKind, WavePhase,
 };
 
 pub const TILE_SIZE: f32 = 48.0;
@@ -59,9 +59,16 @@ const CELL_GAP: f32 = 2.0;
 const ENEMY_Z: f32 = 0.5;
 /// Towers draw above the grid cells but below the HUD text.
 const TOWER_Z: f32 = 1.0;
+/// Attack projectiles draw above towers (so a projectile flying past reads
+/// as "in front of" the tower that fired it) but below Wira.
+const PROJECTILE_Z: f32 = 1.2;
 /// Wira draws above towers — he's the hero unit, so he reads as "on top"
 /// even when standing over a tower's cell.
 const WIRA_Z: f32 = 1.5;
+/// The tower-range indicator draws above grid tiles but below enemies, so it
+/// never hides gameplay-relevant sprites while still reading as "on the
+/// grid."
+const TOWER_RANGE_INDICATOR_Z: f32 = 0.2;
 
 /// Gate-tile color at full Nyawa Rakyat, blended toward
 /// [`GATE_CRITICAL_COLOR`] as they're lost. Deliberately distinct from
@@ -78,6 +85,20 @@ const HP_BAR_EMPTY_COLOR: Color = Color::srgb(0.85, 0.2, 0.2);
 /// Backdrop behind every proportional bar (enemy HP, Nyawa Rakyat), so the
 /// "missing" part of the bar still reads as part of the bar.
 const BAR_BACKGROUND_COLOR: Color = Color::srgb(0.12, 0.12, 0.14);
+
+/// Translucent overlay color for a cell within a tower's range — low alpha
+/// so overlapping cells still read as a single highlighted area rather than
+/// stacking into an opaque block.
+const TOWER_RANGE_INDICATOR_COLOR: Color = Color::srgba(0.95, 0.85, 0.3, 0.25);
+
+/// Size of a projectile's placeholder-art quad, in the same solid-`Sprite`
+/// idiom as every other piece of art in this file — deliberately small so it
+/// reads as "a shot in flight," not another tower/enemy.
+const PROJECTILE_SIZE: Vec2 = Vec2::splat(8.0);
+/// How long a projectile takes to fly from tower to target, in seconds.
+/// Short enough to read as "instant-ish" (the damage it represents already
+/// landed the moment the tick ran) while still being visible at 60 FPS.
+const PROJECTILE_DURATION_SECS: f32 = 0.15;
 
 const ENEMY_HP_BAR_SIZE: Vec2 = Vec2::new((TILE_SIZE - CELL_GAP) * 0.7, 5.0);
 /// Vertical gap between an enemy's quad and the HP bar floating above it.
@@ -172,7 +193,10 @@ pub fn world_to_cell(world: Vec2, grid_width: i32, grid_height: i32) -> Option<G
     })
 }
 
-fn tower_color(kind: TowerKind) -> Color {
+/// `pub(crate)` so `sync::spawn_attack_projectiles` can color a projectile by
+/// its firing tower's archetype, the same colors the tower sprite itself
+/// uses.
+pub(crate) fn tower_color(kind: TowerKind) -> Color {
     match kind {
         TowerKind::MenaraTombak => TOMBAK_COLOR,
         TowerKind::MenaraPemanah => PEMANAH_COLOR,
@@ -207,6 +231,81 @@ pub(crate) fn spawn_tower_sprite(
         },
         Transform::from_translation(translation),
         TowerSprite,
+        PlayingUi,
+    ));
+}
+
+/// Highlights every cell within `range` (Chebyshev distance) of `center`
+/// with a translucent overlay, so a focused or previewed tower's reach reads
+/// directly off the grid instead of the player having to count cells
+/// themselves. `range`/distance semantics match
+/// `game::resolve_tower_damage`'s exactly (both walk the same Chebyshev
+/// definition), so the highlighted cells are always the ones that actually
+/// take damage.
+pub(crate) fn spawn_tower_range_indicator(
+    commands: &mut Commands,
+    center: GridPosition,
+    range: u32,
+    grid_width: i32,
+    grid_height: i32,
+) {
+    let range = i32::try_from(range).unwrap_or(i32::MAX);
+    for dy in -range..=range {
+        for dx in -range..=range {
+            if dx.abs().max(dy.abs()) > range {
+                continue;
+            }
+            let position = GridPosition {
+                x: center.x + dx,
+                y: center.y + dy,
+            };
+            if position.x < 0
+                || position.y < 0
+                || position.x >= grid_width
+                || position.y >= grid_height
+            {
+                continue;
+            }
+            let mut translation = cell_to_world(position, grid_width, grid_height);
+            translation.z = TOWER_RANGE_INDICATOR_Z;
+            commands.spawn((
+                Sprite {
+                    color: TOWER_RANGE_INDICATOR_COLOR,
+                    custom_size: Some(Vec2::splat(TILE_SIZE - CELL_GAP)),
+                    ..default()
+                },
+                Transform::from_translation(translation),
+                TowerRangeIndicator,
+                PlayingUi,
+            ));
+        }
+    }
+}
+
+/// Spawns one short-lived visual projectile flying from `origin` to
+/// `target` — a cosmetic overlay on top of `game::resolve_tower_damage`'s
+/// instant hitscan `AoE`, not a timing change: the damage it represents
+/// already applied the moment the tick ran, this only gives the player
+/// something to see. `color` lets the caller tie a projectile back to the
+/// archetype that fired it (see [`tower_color`]).
+pub(crate) fn spawn_projectile(commands: &mut Commands, origin: Vec3, target: Vec3, color: Color) {
+    let mut spawn_translation = origin;
+    spawn_translation.z = PROJECTILE_Z;
+    let target = Vec3::new(target.x, target.y, PROJECTILE_Z);
+    commands.spawn((
+        Sprite {
+            color,
+            custom_size: Some(PROJECTILE_SIZE),
+            ..default()
+        },
+        Transform::from_translation(spawn_translation),
+        Projectile {
+            origin: spawn_translation,
+            target,
+            elapsed: 0.0,
+            duration: PROJECTILE_DURATION_SECS,
+        },
+        ProjectileSprite,
         PlayingUi,
     ));
 }
@@ -400,16 +499,11 @@ pub fn spawn_nyawa_bar(mut commands: Commands, level: Res<Level>, windows: Query
 /// those values change; `sync::reposition_hud_on_resize` keeps its position
 /// and wrap width in sync with the window's actual size).
 #[allow(clippy::needless_pass_by_value)] // Bevy systems require Res<T> by value, not &Res<T>
-pub fn spawn_hud(
-    mut commands: Commands,
-    level: Res<Level>,
-    selected: Res<SelectedTowerKind>,
-    windows: Query<&Window>,
-) {
+pub fn spawn_hud(mut commands: Commands, level: Res<Level>, windows: Query<&Window>) {
     let state = &level.state;
     let (position, bounds) = hud_layout(window_half_extent(&windows));
     commands.spawn((
-        Text2d::new(hud_text(state, selected.kind)),
+        Text2d::new(hud_text(state)),
         TextFont {
             font_size: TILE_SIZE * 0.5,
             ..default()
@@ -423,19 +517,14 @@ pub fn spawn_hud(
     ));
 }
 
-pub(crate) fn hud_text(state: &GameState, selected: TowerKind) -> String {
-    let name = tower_kind_label(selected);
-    let cost = selected.place_cost();
-    // Tier-1 numbers, so the panel stand-in shows what a fresh tower buys.
-    let TowerStats { damage, range } = tower_stats(selected, 1);
+pub(crate) fn hud_text(state: &GameState) -> String {
     let wave_line = wave_status_text(state);
     let wira_line = wira_status_text(state);
     let emas = state.emas;
     let nyawa_rakyat = state.nyawa_rakyat;
     format!(
-        "Emas: {emas}   Nyawa Rakyat: {nyawa_rakyat}   \
-         [1/2] {name} ({cost} Emas, dmg {damage}, range {range})   \
-         click=build/info menara  shift+click=sell\n\
+        "Emas: {emas}   Nyawa Rakyat: {nyawa_rakyat}\n\
+         klik sel kosong=pilih bangunan   klik menara=info   shift+klik=jual\n\
          {wave_line}   [Space] trigger wave early (+{EARLY_WAVE_BONUS_EMAS} Emas)\n\
          {wira_line}   [W] select Wira, click=move   [F] use skill"
     )

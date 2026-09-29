@@ -43,21 +43,6 @@ pub struct Progress(pub SaveData);
 #[derive(Component)]
 pub struct ResourceHud;
 
-/// Which Tower Archetype the next placement click uses. A minimal stand-in
-/// for the tower panel UI: the number keys set it (see `input.rs`).
-#[derive(Resource)]
-pub struct SelectedTowerKind {
-    pub kind: TowerKind,
-}
-
-impl Default for SelectedTowerKind {
-    fn default() -> Self {
-        Self {
-            kind: TowerKind::MenaraTombak,
-        }
-    }
-}
-
 /// Marker on a sprite standing in for a placed tower, so `sync_towers` can
 /// rebuild the whole set whenever `GameState.towers` changes.
 #[derive(Component)]
@@ -181,6 +166,9 @@ pub struct NyawaRakyatBarFill;
 /// mirroring [`WiraSelected`]'s "selection mode as a resource" precedent.
 /// Reset on every `OnEnter(AppState::Playing)` (see
 /// `input::reset_building_info_panel`) so a panel can't survive a retry.
+/// Mutually exclusive with [`BuildingSelectionPanel`] — both panels share
+/// the same bottom band, so `input::handle_grid_click`'s panel guard never
+/// lets both be open at once.
 #[derive(Resource, Default)]
 pub struct BuildingInfoPanel(pub Option<GridPosition>);
 
@@ -195,6 +183,65 @@ pub struct BuildingInfoUi;
 #[derive(Component)]
 pub struct BuildingUpgradeButton;
 
-/// Marker on the building info panel's "Tutup" button quad.
+/// Marker on the building info panel's "Jual" (sell) button quad.
 #[derive(Component)]
-pub struct BuildingCloseButton;
+pub struct BuildingSellButton;
+
+/// Which empty cell the build-selection panel is currently offering
+/// archetypes for, or `None` when no panel is open. Opened by
+/// `input::handle_grid_click` in place of the old auto-build-on-click
+/// behavior; a successful pick in `screens::handle_build_selection_click`
+/// closes this and opens [`BuildingInfoPanel`] on the same cell, auto-
+/// focusing the tower just placed. Reset on every
+/// `OnEnter(AppState::Playing)` (see `input::reset_build_selection_panel`),
+/// mirroring [`BuildingInfoPanel`]'s reasoning.
+#[derive(Resource, Default)]
+pub struct BuildingSelectionPanel(pub Option<GridPosition>);
+
+/// Marker on every entity making up the build-selection panel, so
+/// `screens::sync_build_selection_panel` can tear the whole panel down in
+/// one query before rebuilding it, mirroring [`BuildingInfoUi`].
+#[derive(Component)]
+pub struct BuildSelectionUi;
+
+/// Marker + payload on one of the build-selection panel's archetype
+/// buttons, so `screens::handle_build_selection_click` knows which
+/// `TowerKind` a click landed on.
+#[derive(Component, Clone, Copy)]
+pub struct BuildOptionButton(pub TowerKind);
+
+/// Which archetype's button the cursor is currently over on the
+/// build-selection panel, with no click required — read by
+/// `sync::sync_tower_range_indicator` to preview that archetype's range
+/// before the player commits to building it. Set by
+/// `screens::track_build_option_hover`; `None` whenever the panel is closed
+/// or the cursor isn't over either button.
+#[derive(Resource, Default)]
+pub struct HoveredBuildOption(pub Option<TowerKind>);
+
+/// Marker on one overlay quad of the tower-range indicator: highlights a
+/// single cell within a focused/previewed tower's range. A whole set of
+/// these is despawned and respawned together by
+/// `sync::sync_tower_range_indicator`, the same idiom as [`BuildingInfoUi`].
+#[derive(Component)]
+pub struct TowerRangeIndicator;
+
+/// A short-lived cosmetic projectile flying from the firing tower's world
+/// position to the target enemy's, spawned by `sync::spawn_attack_projectiles`
+/// once per (tower, enemy) pair already in range that tick — purely visual,
+/// since `GameState::resolve_tower_damage` already applied the damage
+/// instantly; this never touches `Level`. `sync::update_projectiles` lerps
+/// `Transform` from `origin` to `target` over `duration` seconds and
+/// despawns it on arrival.
+#[derive(Component)]
+pub struct Projectile {
+    pub origin: Vec3,
+    pub target: Vec3,
+    pub elapsed: f32,
+    pub duration: f32,
+}
+
+/// Marker on a projectile's sprite, so `sync::update_projectiles` can query
+/// every in-flight projectile without also matching unrelated `Transform`s.
+#[derive(Component)]
+pub struct ProjectileSprite;

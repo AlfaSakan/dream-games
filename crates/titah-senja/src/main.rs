@@ -10,27 +10,31 @@ mod sync;
 
 use bevy::prelude::*;
 use components::{
-    AppState, BuildingInfoPanel, CurrentLevel, Level, Progress, SelectedTowerKind, WiraSelected,
+    AppState, BuildingInfoPanel, BuildingSelectionPanel, CurrentLevel, HoveredBuildOption, Level,
+    Progress, WiraSelected,
 };
 use game::TICK_DURATION_SECS;
 use input::{
-    advance_game_tick, handle_grid_click, reset_building_info_panel, reset_wira_selection,
-    select_tower_kind, select_wira, trigger_wave_early, trigger_wira_skill,
+    advance_game_tick, handle_grid_click, reset_build_selection_panel, reset_building_info_panel,
+    reset_wira_selection, select_wira, trigger_wave_early, trigger_wira_skill,
 };
 use levels::babak_1_levels;
 use render::{spawn_camera, spawn_hud, spawn_level, spawn_nyawa_bar, spawn_wira};
 use screens::{
     check_level_outcome, despawn_dialog_screen, despawn_end_screen, despawn_level_select,
-    despawn_playing, handle_building_info_click, handle_dialog_click, handle_end_screen_click,
-    handle_level_select_click, reposition_dialog_on_resize, reposition_end_screen_on_resize,
+    despawn_playing, handle_build_selection_click, handle_building_info_click,
+    handle_dialog_click, handle_end_screen_click, handle_level_select_click,
+    reposition_dialog_on_resize, reposition_end_screen_on_resize,
     reposition_level_select_on_resize, spawn_defeat_screen, spawn_dialog_screen,
-    spawn_level_select, spawn_victory_screen, sync_building_info_panel,
+    spawn_level_select, spawn_victory_screen, sync_build_selection_panel,
+    sync_building_info_panel, track_build_option_hover,
 };
 use sync::{
-    reposition_hud_on_resize, sync_enemies, sync_gate_tile, sync_hud, sync_nyawa_bar, sync_towers,
-    sync_wira,
+    reposition_hud_on_resize, spawn_attack_projectiles, sync_enemies, sync_gate_tile, sync_hud,
+    sync_nyawa_bar, sync_towers, sync_tower_range_indicator, sync_wira, update_projectiles,
 };
 
+#[allow(clippy::too_many_lines)] // one App-builder chain, not a candidate for splitting up
 fn main() {
     App::new()
         .insert_resource(ClearColor(Color::srgb(0.1, 0.1, 0.15)))
@@ -42,9 +46,10 @@ fn main() {
         })
         .insert_resource(Progress(progress::load()))
         .init_resource::<CurrentLevel>()
-        .init_resource::<SelectedTowerKind>()
         .init_resource::<WiraSelected>()
         .init_resource::<BuildingInfoPanel>()
+        .init_resource::<BuildingSelectionPanel>()
+        .init_resource::<HoveredBuildOption>()
         // `desktop_app()` sets `focused_mode: Reactive`, which stalls the
         // Update schedule between input events even while focused and being
         // played — see this repo's CLAUDE.md crypt-crawler postmortem #4.
@@ -90,6 +95,7 @@ fn main() {
                 spawn_nyawa_bar,
                 reset_wira_selection,
                 reset_building_info_panel,
+                reset_build_selection_panel,
             )
                 .chain(),
         )
@@ -98,9 +104,13 @@ fn main() {
         // completes before `Update` in the same frame — so a tick's effects
         // (including any wave auto-start, or the level resolving) are
         // visible to this frame's sync/outcome systems immediately below.
+        // `spawn_attack_projectiles` runs right after the tick that just
+        // applied tower damage, since "in range this tick" and "just hit
+        // this tick" are the same set for this game's cooldown-free AoE
+        // combat (see its doc comment).
         .add_systems(
             FixedUpdate,
-            (advance_game_tick, check_level_outcome)
+            (advance_game_tick, spawn_attack_projectiles, check_level_outcome)
                 .chain()
                 .run_if(in_state(AppState::Playing)),
         )
@@ -110,21 +120,25 @@ fn main() {
         .add_systems(
             Update,
             (
-                select_tower_kind,
+                track_build_option_hover,
                 select_wira,
                 // Runs before `handle_grid_click`, which bails out entirely
                 // while a panel is open — the panel owns the click.
                 handle_building_info_click,
+                handle_build_selection_click,
                 handle_grid_click,
                 trigger_wave_early,
                 trigger_wira_skill,
                 sync_towers,
                 sync_enemies,
+                sync_tower_range_indicator,
+                update_projectiles,
                 sync_wira,
                 sync_gate_tile,
                 sync_nyawa_bar,
                 sync_hud,
                 sync_building_info_panel,
+                sync_build_selection_panel,
                 reposition_hud_on_resize,
             )
                 .chain()

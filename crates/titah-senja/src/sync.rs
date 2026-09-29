@@ -3,29 +3,27 @@ use bevy::text::TextBounds;
 use bevy::window::WindowResized;
 
 use crate::components::{
-    EnemySprite, GateTile, Level, NyawaRakyatBar, NyawaRakyatBarFill, ResourceHud,
-    SelectedTowerKind, TowerSprite, WiraSprite,
+    BuildingInfoPanel, BuildingSelectionPanel, EnemySprite, GateTile, HoveredBuildOption, Level,
+    NyawaRakyatBar, NyawaRakyatBarFill, Projectile, ResourceHud, TowerRangeIndicator, TowerSprite,
+    WiraSprite,
 };
+use crate::game::{TowerKind, chebyshev_distance, tower_stats};
 use crate::render::{
     bar_fill_size, cell_to_world, gate_color, hud_layout, hud_text, nyawa_bar_layout, nyawa_ratio,
-    spawn_enemy_sprite, spawn_tower_sprite, window_half_extent,
+    spawn_enemy_sprite, spawn_projectile, spawn_tower_range_indicator, spawn_tower_sprite,
+    tower_color, window_half_extent,
 };
 
-/// Keeps the Emas/Nyawa Rakyat HUD text in sync with `GameState`, and with
-/// which Tower Archetype is currently selected for placement.
+/// Keeps the Emas/Nyawa Rakyat HUD text in sync with `GameState`.
 #[allow(clippy::needless_pass_by_value)] // Bevy systems require Res<T> by value, not &Res<T>
-pub fn sync_hud(
-    level: Res<Level>,
-    selected: Res<SelectedTowerKind>,
-    mut query: Query<&mut Text2d, With<ResourceHud>>,
-) {
-    if !level.is_changed() && !selected.is_changed() {
+pub fn sync_hud(level: Res<Level>, mut query: Query<&mut Text2d, With<ResourceHud>>) {
+    if !level.is_changed() {
         return;
     }
     let Ok(mut text) = query.single_mut() else {
         return;
     };
-    text.0 = hud_text(&level.state, selected.kind);
+    text.0 = hud_text(&level.state);
 }
 
 /// Keeps the HUD's position and wrap width matched to the window's current
@@ -169,4 +167,97 @@ pub fn sync_wira(level: Res<Level>, mut query: Query<&mut Transform, With<WiraSp
     let translation = cell_to_world(state.wira.position, state.grid_width, state.grid_height);
     transform.translation.x = translation.x;
     transform.translation.y = translation.y;
+}
+
+/// Shows the range a tower reaches: the fixed range of the tower currently
+/// focused in `BuildingInfoPanel`, or — while no tower is focused — a
+/// preview of whichever archetype is hovered in `BuildingSelectionPanel`
+/// (defaulting to `MenaraTombak` before the player hovers either button), so
+/// range is visible both after and before a tower is built. The two panels
+/// are mutually exclusive (see `BuildingInfoPanel`'s doc comment), so at
+/// most one branch below ever fires. Follows `sync_towers`'s
+/// despawn-everything-and-respawn idiom: at most a handful of overlay quads
+/// exist at once. Unlike the panels themselves, this needs no resize
+/// handling — cell positions are grid-relative, not window-relative (see
+/// `render::cell_to_world`).
+#[allow(clippy::needless_pass_by_value)] // Bevy systems require Res<T> by value, not &Res<T>
+pub fn sync_tower_range_indicator(
+    mut commands: Commands,
+    info_panel: Res<BuildingInfoPanel>,
+    selection_panel: Res<BuildingSelectionPanel>,
+    hovered: Res<HoveredBuildOption>,
+    level: Res<Level>,
+    existing: Query<Entity, With<TowerRangeIndicator>>,
+) {
+    if !info_panel.is_changed()
+        && !selection_panel.is_changed()
+        && !hovered.is_changed()
+        && !level.is_changed()
+    {
+        return;
+    }
+    for entity in &existing {
+        commands.entity(entity).despawn();
+    }
+    let state = &level.state;
+    if let Some(cell) = info_panel.0 {
+        if let Some(tower) = state.tower_at(cell) {
+            let range = tower_stats(tower.kind, tower.tier).range;
+            spawn_tower_range_indicator(&mut commands, cell, range, state.grid_width, state.grid_height);
+        }
+        return;
+    }
+    if let Some(cell) = selection_panel.0 {
+        let kind = hovered.0.unwrap_or(TowerKind::MenaraTombak);
+        let range = tower_stats(kind, 1).range;
+        spawn_tower_range_indicator(&mut commands, cell, range, state.grid_width, state.grid_height);
+    }
+}
+
+/// Spawns one visual projectile per (tower, enemy) pair currently in range,
+/// right after `advance_game_tick` applies that same range check as instant
+/// damage (`game::resolve_tower_damage`). That function has no cooldown or
+/// single-target lock, so "in range this tick" and "just hit this tick" are
+/// exactly the same set — this re-reads the post-tick state to decide what
+/// to show rather than duplicating or guessing at combat rules. Purely
+/// cosmetic: it never touches `Level`, so it can't affect damage timing or
+/// balance. Doesn't follow the despawn-everything-and-respawn idiom other
+/// sync systems here use — each projectile is an independent, short-lived
+/// visual `update_projectiles` retires on its own, not a persistent set
+/// rebuilt from `Level`.
+#[allow(clippy::needless_pass_by_value)] // Bevy systems require Res<T> by value, not &Res<T>
+pub fn spawn_attack_projectiles(mut commands: Commands, level: Res<Level>) {
+    let state = &level.state;
+    for tower in &state.towers {
+        let combat_stats = tower_stats(tower.kind, tower.tier);
+        let range = i32::try_from(combat_stats.range).unwrap_or(i32::MAX);
+        let origin = cell_to_world(tower.position, state.grid_width, state.grid_height);
+        let color = tower_color(tower.kind);
+        for enemy in &state.enemies {
+            if chebyshev_distance(tower.position, enemy.position) <= range {
+                let target = cell_to_world(enemy.position, state.grid_width, state.grid_height);
+                spawn_projectile(&mut commands, origin, target, color);
+            }
+        }
+    }
+}
+
+/// Advances every in-flight projectile toward its target and despawns it on
+/// arrival — pure visual animation, decoupled from the `FixedUpdate` tick
+/// rate that spawned it (`spawn_attack_projectiles`), so projectiles glide
+/// smoothly at whatever frame rate the window renders at.
+#[allow(clippy::needless_pass_by_value)] // Bevy systems require Res<T> by value, not &Res<T>
+pub fn update_projectiles(
+    mut commands: Commands,
+    time: Res<Time>,
+    mut query: Query<(Entity, &mut Projectile, &mut Transform)>,
+) {
+    for (entity, mut projectile, mut transform) in &mut query {
+        projectile.elapsed += time.delta_secs();
+        let t = (projectile.elapsed / projectile.duration).clamp(0.0, 1.0);
+        transform.translation = projectile.origin.lerp(projectile.target, t);
+        if t >= 1.0 {
+            commands.entity(entity).despawn();
+        }
+    }
 }
