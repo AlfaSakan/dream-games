@@ -13,6 +13,14 @@ pub struct GridPosition {
     pub y: i32,
 }
 
+/// Chebyshev (grid) distance between `a` and `b`: the number of grid steps
+/// (including diagonals) to get from one to the other. Shared by every
+/// range check in this file (tower attack range, Wira's skill range) so
+/// range semantics can't drift between them.
+fn chebyshev_distance(a: GridPosition, b: GridPosition) -> i32 {
+    (a.x - b.x).abs().max((a.y - b.y).abs())
+}
+
 /// Rank Prajurit's two Tower Archetypes (`CONTEXT.md`): a melee
 /// adjacent-only tower and a ranged one. Later Rank unlock more.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -133,7 +141,8 @@ pub enum TowerActionError {
     /// (ADR-0004: the path is fixed level data, never re-routed around
     /// towers).
     CellOnPath,
-    /// Another tower already stands on the target cell.
+    /// Another tower already stands on the target cell, or Wira does
+    /// (see [`GameState::place_tower`]).
     CellOccupied,
     /// The target cell holds no tower to upgrade or sell.
     NoTowerAtCell,
@@ -314,6 +323,58 @@ pub struct WiraState {
     pub skill_cooldown: u32,
 }
 
+/// Flat damage Wira's active skill deals to every enemy within
+/// [`WIRA_SKILL_RANGE`] (Chebyshev distance) of his current position.
+/// Placeholder economy value (see [`TowerKind::place_cost`]): higher than
+/// any single tower tick (tier-3 `MenaraTombak` deals 10/tick, tier-3
+/// `MenaraPemanah` deals 6/tick) so the burst reads as a hero "ultimate"
+/// rather than another tower tick in manual playtest.
+pub const WIRA_SKILL_DAMAGE: u32 = 12;
+
+/// Range (Chebyshev distance, in cells) of Wira's active skill from his
+/// current position. Placeholder economy value: between `MenaraTombak`'s
+/// melee-only range (1) and `MenaraPemanah`'s ranged reach (3), so the
+/// burst visibly covers a small cluster of cells without matching the
+/// best tower's range outright.
+pub const WIRA_SKILL_RANGE: u32 = 2;
+
+/// Cooldown, in [`GameState::advance_tick`] calls (each
+/// [`TICK_DURATION_SECS`] long), before Wira's skill can be used again.
+/// Placeholder economy value: 6 ticks * 0.5s = 3.0s — long enough to read
+/// as "on cooldown" in a manual playtest, short enough to use more than
+/// once per wave.
+pub const WIRA_SKILL_COOLDOWN_TICKS: u32 = 6;
+
+/// Why a `move_wira` call was rejected. Mirrors [`TowerActionError`]: every
+/// rejection leaves `GameState` untouched.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WiraMoveError {
+    /// The target cell lies outside the grid.
+    OutOfBounds,
+    /// The target cell is on the enemy path, which must stay walkable
+    /// (ADR-0004).
+    CellOnPath,
+    /// A tower already stands on the target cell.
+    CellOccupied,
+}
+
+/// Why a `use_wira_skill` call was rejected. Mirrors [`TowerActionError`]:
+/// every rejection leaves `GameState` untouched.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WiraSkillError {
+    /// [`WiraState::skill_cooldown`] is still greater than zero.
+    OnCooldown,
+}
+
+/// Summary of what [`GameState::use_wira_skill`] did, so callers (and
+/// tests) can assert the `AoE` actually landed without re-deriving it from
+/// `enemies` themselves.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct WiraSkillEffect {
+    /// How many enemies were within [`WIRA_SKILL_RANGE`] and took damage.
+    pub enemies_hit: u32,
+}
+
 /// The full simulation state for one Titah Senja level: grid, fixed path,
 /// placed towers, active enemies, Wira, wave progress, and the two resources
 /// (Emas, Nyawa Rakyat) from `CONTEXT.md`'s domain vocabulary.
@@ -368,7 +429,9 @@ impl GameState {
     /// # Errors
     ///
     /// Rejects (leaving `self` untouched) when the cell is off-grid, on the
-    /// enemy path, already occupied, or unaffordable.
+    /// enemy path, already occupied (by another tower or by Wira — see
+    /// [`GameState::move_wira`], which rejects the mirror image: moving
+    /// Wira onto a tower-occupied cell), or unaffordable.
     pub fn place_tower(
         &mut self,
         position: GridPosition,
@@ -380,7 +443,7 @@ impl GameState {
         if self.is_path_cell(position) {
             return Err(TowerActionError::CellOnPath);
         }
-        if self.tower_at(position).is_some() {
+        if self.tower_at(position).is_some() || position == self.wira.position {
             return Err(TowerActionError::CellOccupied);
         }
         let cost = kind.place_cost();
@@ -444,6 +507,64 @@ impl GameState {
         Ok(refund)
     }
 
+    /// Moves Wira to `position`, the player-directed repositioning distinct
+    /// from a fixed tower placement (ADR-0004: Wira is not confined once
+    /// placed). Teleports instantly — no movement cooldown or pathing.
+    ///
+    /// # Errors
+    ///
+    /// Rejects (leaving `self` untouched) when the target cell is
+    /// off-grid, on the enemy path, or occupied by a tower. Enemies
+    /// standing on the target cell do **not** block the move — enemies
+    /// aren't grid-blocking obstacles anywhere else in this file (see
+    /// [`GameState::place_tower`], which likewise only checks path/tower
+    /// occupancy).
+    pub fn move_wira(&mut self, position: GridPosition) -> Result<(), WiraMoveError> {
+        if !self.is_in_bounds(position) {
+            return Err(WiraMoveError::OutOfBounds);
+        }
+        if self.is_path_cell(position) {
+            return Err(WiraMoveError::CellOnPath);
+        }
+        if self.tower_index_at(position).is_some() {
+            return Err(WiraMoveError::CellOccupied);
+        }
+
+        self.wira.position = position;
+        Ok(())
+    }
+
+    /// Triggers Wira's active skill: an `AoE` damage burst that deals
+    /// [`WIRA_SKILL_DAMAGE`] to every enemy within [`WIRA_SKILL_RANGE`]
+    /// (Chebyshev distance) of Wira's current position, then starts
+    /// [`WIRA_SKILL_COOLDOWN_TICKS`] of cooldown. Mirrors
+    /// [`GameState::resolve_tower_damage`]'s `AoE` idiom, centered on
+    /// `self.wira.position` instead of a tower. Succeeds (and still starts
+    /// the cooldown) even when no enemy is in range.
+    ///
+    /// # Errors
+    ///
+    /// Rejects (leaving `self` untouched) while
+    /// [`WiraState::skill_cooldown`] is still greater than zero.
+    pub fn use_wira_skill(&mut self) -> Result<WiraSkillEffect, WiraSkillError> {
+        if self.wira.skill_cooldown > 0 {
+            return Err(WiraSkillError::OnCooldown);
+        }
+
+        let range = i32::try_from(WIRA_SKILL_RANGE).unwrap_or(i32::MAX);
+        let damage = i32::try_from(WIRA_SKILL_DAMAGE).unwrap_or(i32::MAX);
+        let mut enemies_hit = 0u32;
+        for enemy in &mut self.enemies {
+            if chebyshev_distance(self.wira.position, enemy.position) <= range {
+                enemy.hp -= damage;
+                enemies_hit += 1;
+            }
+        }
+
+        self.wira.skill_cooldown = WIRA_SKILL_COOLDOWN_TICKS;
+        Ok(WiraSkillEffect { enemies_hit })
+    }
+
     /// Ends the current countdown early and starts `waves[wave_index]`
     /// immediately, awarding [`EARLY_WAVE_BONUS_EMAS`] for skipping the
     /// wait. Returns the bonus awarded.
@@ -480,7 +601,16 @@ impl GameState {
         self.advance_wave_timer(dt);
         self.move_enemies(dt);
         self.resolve_tower_damage();
+        self.tick_wira_cooldown();
         self.resolve_deaths();
+    }
+
+    /// Decrements `wira.skill_cooldown` by one tick, saturating at zero.
+    /// Cooldown is tick-counted (not seconds), matching how tower damage is
+    /// calibrated as "per tick" at [`TICK_DURATION_SECS`] rather than per
+    /// `dt`-second call.
+    fn tick_wira_cooldown(&mut self) {
+        self.wira.skill_cooldown = self.wira.skill_cooldown.saturating_sub(1);
     }
 
     /// Ticks the countdown/spawn timer down by `dt` and, each time it
@@ -596,9 +726,8 @@ impl GameState {
         for enemy in &mut self.enemies {
             for tower in &self.towers {
                 let stats = tower_stats(tower.kind, tower.tier);
-                let dx = (tower.position.x - enemy.position.x).abs();
-                let dy = (tower.position.y - enemy.position.y).abs();
-                if dx.max(dy) <= i32::try_from(stats.range).unwrap_or(i32::MAX) {
+                let range = i32::try_from(stats.range).unwrap_or(i32::MAX);
+                if chebyshev_distance(tower.position, enemy.position) <= range {
                     enemy.hp -= i32::try_from(stats.damage).unwrap_or(i32::MAX);
                 }
             }
@@ -752,6 +881,25 @@ mod tests {
         let before = state.clone();
         assert_eq!(
             state.place_tower(position, TowerKind::MenaraPemanah),
+            Err(TowerActionError::CellOccupied)
+        );
+        assert_eq!(state, before);
+    }
+
+    #[test]
+    fn place_tower_is_rejected_on_wiras_cell_leaving_state_unchanged() {
+        let mut state = minimal_state();
+        state.emas = 100;
+        // Wira starts on a path cell in `minimal_state()`, which is already
+        // rejected as `CellOnPath` — move him to open ground first so this
+        // test exercises the Wira-occupancy check specifically.
+        state
+            .move_wira(GridPosition { x: 1, y: 0 })
+            .expect("move to an open cell should succeed");
+        let before = state.clone();
+
+        assert_eq!(
+            state.place_tower(state.wira.position, TowerKind::MenaraTombak),
             Err(TowerActionError::CellOccupied)
         );
         assert_eq!(state, before);
@@ -1342,5 +1490,172 @@ mod tests {
         assert_eq!(state.wave_phase, WavePhase::Finished);
         assert!(state.enemies.is_empty());
         assert_eq!(state.outcome(), LevelOutcome::Defeat);
+    }
+
+    #[test]
+    fn use_wira_skill_damages_enemies_within_range_and_starts_cooldown() {
+        let mut state = minimal_state();
+        state.enemies.push(EnemyUnit {
+            kind: EnemyKind::PrajuritRival,
+            hp: EnemyKind::PrajuritRival.max_hp(),
+            position: state.wira.position,
+            path_index: 0,
+            progress: 0.0,
+        });
+
+        let effect = state
+            .use_wira_skill()
+            .expect("skill should succeed while off cooldown");
+
+        assert_eq!(effect, WiraSkillEffect { enemies_hit: 1 });
+        assert_eq!(
+            state.enemies[0].hp,
+            EnemyKind::PrajuritRival.max_hp() - i32::try_from(WIRA_SKILL_DAMAGE).unwrap()
+        );
+        assert_eq!(state.wira.skill_cooldown, WIRA_SKILL_COOLDOWN_TICKS);
+    }
+
+    #[test]
+    fn use_wira_skill_ignores_enemies_outside_range() {
+        let mut state = minimal_state();
+        let far_position = GridPosition {
+            x: state.wira.position.x + i32::try_from(WIRA_SKILL_RANGE).unwrap() + 1,
+            y: state.wira.position.y,
+        };
+        state.enemies.push(EnemyUnit {
+            kind: EnemyKind::PrajuritRival,
+            hp: EnemyKind::PrajuritRival.max_hp(),
+            position: far_position,
+            path_index: 0,
+            progress: 0.0,
+        });
+
+        let effect = state
+            .use_wira_skill()
+            .expect("skill should succeed while off cooldown");
+
+        assert_eq!(effect, WiraSkillEffect { enemies_hit: 0 });
+        assert_eq!(state.enemies[0].hp, EnemyKind::PrajuritRival.max_hp());
+        assert_eq!(state.wira.skill_cooldown, WIRA_SKILL_COOLDOWN_TICKS);
+    }
+
+    #[test]
+    fn use_wira_skill_with_no_enemies_still_sets_cooldown() {
+        let mut state = minimal_state();
+
+        let effect = state
+            .use_wira_skill()
+            .expect("skill should succeed even with nothing to hit");
+
+        assert_eq!(effect, WiraSkillEffect { enemies_hit: 0 });
+        assert_eq!(state.wira.skill_cooldown, WIRA_SKILL_COOLDOWN_TICKS);
+    }
+
+    #[test]
+    fn use_wira_skill_rejected_while_on_cooldown_leaving_state_unchanged() {
+        let mut state = minimal_state();
+        state
+            .use_wira_skill()
+            .expect("first use while off cooldown should succeed");
+
+        let before = state.clone();
+        assert_eq!(state.use_wira_skill(), Err(WiraSkillError::OnCooldown));
+        assert_eq!(state, before);
+    }
+
+    #[test]
+    fn wira_skill_cooldown_counts_down_each_tick_and_saturates_at_zero() {
+        let mut state = minimal_state();
+        state
+            .use_wira_skill()
+            .expect("first use while off cooldown should succeed");
+        assert_eq!(state.wira.skill_cooldown, WIRA_SKILL_COOLDOWN_TICKS);
+
+        for _ in 0..WIRA_SKILL_COOLDOWN_TICKS {
+            state.advance_tick(TICK_DURATION_SECS);
+        }
+        assert_eq!(state.wira.skill_cooldown, 0);
+
+        // Further ticks must not underflow the unsigned counter.
+        state.advance_tick(TICK_DURATION_SECS);
+        assert_eq!(state.wira.skill_cooldown, 0);
+    }
+
+    #[test]
+    fn use_wira_skill_succeeds_again_once_cooldown_reaches_zero() {
+        let mut state = minimal_state();
+        state
+            .use_wira_skill()
+            .expect("first use while off cooldown should succeed");
+
+        for _ in 0..WIRA_SKILL_COOLDOWN_TICKS {
+            state.advance_tick(TICK_DURATION_SECS);
+        }
+
+        assert!(state.use_wira_skill().is_ok());
+        assert_eq!(state.wira.skill_cooldown, WIRA_SKILL_COOLDOWN_TICKS);
+    }
+
+    #[test]
+    fn move_wira_repositions_to_an_open_cell() {
+        let mut state = minimal_state();
+        let target = GridPosition { x: 1, y: 0 };
+
+        assert_eq!(state.move_wira(target), Ok(()));
+        assert_eq!(state.wira.position, target);
+    }
+
+    #[test]
+    fn move_wira_rejects_out_of_bounds_cell_leaving_state_unchanged() {
+        let mut state = minimal_state();
+        let before = state.clone();
+
+        assert_eq!(
+            state.move_wira(GridPosition { x: 5, y: 5 }),
+            Err(WiraMoveError::OutOfBounds)
+        );
+        assert_eq!(state, before);
+    }
+
+    #[test]
+    fn move_wira_rejects_cell_on_the_path_leaving_state_unchanged() {
+        let mut state = minimal_state();
+        let before = state.clone();
+
+        assert_eq!(
+            state.move_wira(GridPosition { x: 1, y: 1 }),
+            Err(WiraMoveError::CellOnPath)
+        );
+        assert_eq!(state, before);
+    }
+
+    #[test]
+    fn move_wira_rejects_cell_occupied_by_a_tower_leaving_state_unchanged() {
+        let mut state = minimal_state();
+        state.emas = 100;
+        let target = GridPosition { x: 1, y: 0 };
+        state
+            .place_tower(target, TowerKind::MenaraTombak)
+            .expect("placement on an open cell should succeed");
+
+        let before = state.clone();
+        assert_eq!(state.move_wira(target), Err(WiraMoveError::CellOccupied));
+        assert_eq!(state, before);
+    }
+
+    #[test]
+    fn move_wira_onto_a_cell_with_an_enemy_succeeds() {
+        let mut state = minimal_state();
+        let target = GridPosition { x: 1, y: 0 };
+        state.enemies.push(EnemyUnit {
+            kind: EnemyKind::PrajuritRival,
+            hp: EnemyKind::PrajuritRival.max_hp(),
+            position: target,
+            path_index: 0,
+            progress: 0.0,
+        });
+
+        assert_eq!(state.move_wira(target), Ok(()));
+        assert_eq!(state.wira.position, target);
     }
 }

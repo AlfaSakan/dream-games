@@ -1,7 +1,9 @@
 use bevy::prelude::*;
 
-use crate::components::{EnemySprite, Level, ResourceHud, SelectedTowerKind, TowerSprite};
-use crate::render::{hud_text, spawn_enemy_sprite, spawn_tower_sprite};
+use crate::components::{
+    EnemySprite, Level, ResourceHud, SelectedTowerKind, TowerSprite, WiraSprite,
+};
+use crate::render::{cell_to_world, hud_text, spawn_enemy_sprite, spawn_tower_sprite};
 
 /// Keeps the Emas/Nyawa Rakyat HUD text in sync with `GameState`, and with
 /// which Tower Archetype is currently selected for placement.
@@ -69,4 +71,22 @@ pub fn sync_enemies(
             (state.grid_width, state.grid_height),
         );
     }
+}
+
+/// Repositions the (single, always-present) Wira sprite whenever
+/// `GameState.wira.position` changes. Unlike `sync_towers`/`sync_enemies`,
+/// this doesn't despawn/respawn: there is always exactly one Wira sprite,
+/// so moving its `Transform` in place is simpler and avoids flicker.
+#[allow(clippy::needless_pass_by_value)] // Bevy systems require Res<T> by value, not &Res<T>
+pub fn sync_wira(level: Res<Level>, mut query: Query<&mut Transform, With<WiraSprite>>) {
+    if !level.is_changed() {
+        return;
+    }
+    let Ok(mut transform) = query.single_mut() else {
+        return;
+    };
+    let state = &level.state;
+    let translation = cell_to_world(state.wira.position, state.grid_width, state.grid_height);
+    transform.translation.x = translation.x;
+    transform.translation.y = translation.y;
 }

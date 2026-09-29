@@ -8,17 +8,20 @@ mod screens;
 mod sync;
 
 use bevy::prelude::*;
-use components::{AppState, CurrentLevel, Level, Progress, SelectedTowerKind};
+use components::{AppState, CurrentLevel, Level, Progress, SelectedTowerKind, WiraSelected};
 use game::TICK_DURATION_SECS;
-use input::{advance_game_tick, handle_grid_click, select_tower_kind, trigger_wave_early};
+use input::{
+    advance_game_tick, handle_grid_click, reset_wira_selection, select_tower_kind, select_wira,
+    trigger_wave_early, trigger_wira_skill,
+};
 use levels::babak_1_levels;
-use render::{spawn_camera, spawn_hud, spawn_level};
+use render::{spawn_camera, spawn_hud, spawn_level, spawn_wira};
 use screens::{
     check_level_outcome, despawn_end_screen, despawn_level_select, despawn_playing,
-    handle_end_screen_click, handle_level_select_click, spawn_defeat_screen,
-    spawn_level_select, spawn_victory_screen,
+    handle_end_screen_click, handle_level_select_click, spawn_defeat_screen, spawn_level_select,
+    spawn_victory_screen,
 };
-use sync::{sync_enemies, sync_hud, sync_towers};
+use sync::{sync_enemies, sync_hud, sync_towers, sync_wira};
 
 fn main() {
     App::new()
@@ -32,6 +35,7 @@ fn main() {
         .insert_resource(Progress(progress::load()))
         .init_resource::<CurrentLevel>()
         .init_resource::<SelectedTowerKind>()
+        .init_resource::<WiraSelected>()
         // `desktop_app()` sets `focused_mode: Reactive`, which stalls the
         // Update schedule between input events even while focused and being
         // played — see this repo's CLAUDE.md crypt-crawler postmortem #4.
@@ -67,7 +71,10 @@ fn main() {
             Update,
             handle_level_select_click.run_if(in_state(AppState::LevelSelect)),
         )
-        .add_systems(OnEnter(AppState::Playing), (spawn_level, spawn_hud).chain())
+        .add_systems(
+            OnEnter(AppState::Playing),
+            (spawn_level, spawn_wira, spawn_hud, reset_wira_selection).chain(),
+        )
         .add_systems(OnExit(AppState::Playing), despawn_playing)
         // Simulation ticks run on Bevy's fixed schedule, which always
         // completes before `Update` in the same frame — so a tick's effects
@@ -86,10 +93,13 @@ fn main() {
             Update,
             (
                 select_tower_kind,
+                select_wira,
                 handle_grid_click,
                 trigger_wave_early,
+                trigger_wira_skill,
                 sync_towers,
                 sync_enemies,
+                sync_wira,
                 sync_hud,
             )
                 .chain()
