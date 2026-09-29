@@ -48,6 +48,7 @@ impl LevelDefinition {
             wave_phase,
             emas: self.starting_emas,
             nyawa_rakyat: self.starting_nyawa_rakyat,
+            max_nyawa_rakyat: self.starting_nyawa_rakyat,
         }
     }
 }
@@ -343,6 +344,15 @@ mod tests {
             assert_eq!(state.wave_phase, WavePhase::Countdown);
             assert_eq!(state.wave_timer, level.waves[0].countdown);
             assert_eq!(state.outcome(), LevelOutcome::InProgress);
+        }
+    }
+
+    #[test]
+    fn every_level_starts_at_full_nyawa_rakyat() {
+        for level in babak_1_levels() {
+            let state = level.build();
+            assert_eq!(state.nyawa_rakyat, level.starting_nyawa_rakyat);
+            assert_eq!(state.max_nyawa_rakyat, state.nyawa_rakyat);
         }
     }
 

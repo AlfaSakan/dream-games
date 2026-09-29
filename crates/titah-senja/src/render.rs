@@ -1,10 +1,11 @@
+use bevy::color::Mix;
 use bevy::prelude::*;
 use bevy::sprite::Anchor;
 use bevy::text::TextBounds;
 
 use crate::components::{
-    EnemySprite, GridTile, Level, PlayingUi, ResourceHud, SelectedTowerKind, TowerSprite,
-    WiraSprite,
+    EnemySprite, GateTile, GridTile, Level, NyawaRakyatBar, NyawaRakyatBarFill, PlayingUi,
+    ResourceHud, SelectedTowerKind, TowerSprite, WiraSprite,
 };
 use crate::game::{
     EARLY_WAVE_BONUS_EMAS, EnemyKind, EnemyUnit, GameState, GridPosition, MAX_TOWER_TIER,
@@ -61,6 +62,79 @@ const TOWER_Z: f32 = 1.0;
 /// Wira draws above towers — he's the hero unit, so he reads as "on top"
 /// even when standing over a tower's cell.
 const WIRA_Z: f32 = 1.5;
+
+/// Gate-tile color at full Nyawa Rakyat, blended toward
+/// [`GATE_CRITICAL_COLOR`] as they're lost. Deliberately distinct from
+/// `PATH_COLOR` so the gate reads as "the thing being defended" rather than
+/// as one more path cell.
+const GATE_FULL_COLOR: Color = Color::srgb(0.35, 0.7, 0.45);
+/// Gate-tile color once Nyawa Rakyat hit zero.
+const GATE_CRITICAL_COLOR: Color = Color::srgb(0.75, 0.15, 0.15);
+
+/// HP-bar color at full HP, blended toward [`HP_BAR_EMPTY_COLOR`] as an
+/// enemy is worn down.
+const HP_BAR_FULL_COLOR: Color = Color::srgb(0.25, 0.8, 0.3);
+const HP_BAR_EMPTY_COLOR: Color = Color::srgb(0.85, 0.2, 0.2);
+/// Backdrop behind every proportional bar (enemy HP, Nyawa Rakyat), so the
+/// "missing" part of the bar still reads as part of the bar.
+const BAR_BACKGROUND_COLOR: Color = Color::srgb(0.12, 0.12, 0.14);
+
+const ENEMY_HP_BAR_SIZE: Vec2 = Vec2::new((TILE_SIZE - CELL_GAP) * 0.7, 5.0);
+/// Vertical gap between an enemy's quad and the HP bar floating above it.
+const ENEMY_HP_BAR_GAP: f32 = 4.0;
+/// HP bars draw just above enemies so an enemy passing under another one's
+/// bar can't hide it, but still below towers.
+const ENEMY_HP_BAR_Z: f32 = 0.6;
+
+const NYAWA_BAR_SIZE: Vec2 = Vec2::new(220.0, 14.0);
+/// Vertical gap between the bottom of the HUD's three text lines and the
+/// Nyawa Rakyat bar hanging below them.
+const NYAWA_BAR_TOP_GAP: f32 = 96.0;
+
+/// A bar fill's size for a `0.0..=1.0` proportion, shrinking horizontally
+/// only. Paired with `Anchor::CenterLeft` so the fill drains toward its
+/// background's left edge instead of shrinking around its own center.
+pub(crate) fn bar_fill_size(size: Vec2, ratio: f32) -> Vec2 {
+    Vec2::new(size.x * ratio.clamp(0.0, 1.0), size.y)
+}
+
+/// Where a `Anchor::CenterLeft` fill sits so it starts at the left edge of a
+/// background quad centered on `center`.
+fn bar_fill_origin(center: Vec2, size: Vec2) -> Vec2 {
+    Vec2::new(center.x - size.x / 2.0, center.y)
+}
+
+/// Share of Nyawa Rakyat still standing, `0.0..=1.0`. A level authored with
+/// zero starting Nyawa Rakyat would be unwinnable, but the division still
+/// has to be defined, so it reads as fully drained.
+#[allow(clippy::cast_precision_loss)] // Nyawa Rakyat counts are single digits, far below f32's mantissa
+pub(crate) fn nyawa_ratio(state: &GameState) -> f32 {
+    if state.max_nyawa_rakyat == 0 {
+        return 0.0;
+    }
+    state.nyawa_rakyat as f32 / state.max_nyawa_rakyat as f32
+}
+
+/// The gate cell's color for a given remaining-Nyawa-Rakyat proportion.
+pub(crate) fn gate_color(ratio: f32) -> Color {
+    GATE_CRITICAL_COLOR.mix(&GATE_FULL_COLOR, ratio.clamp(0.0, 1.0))
+}
+
+/// The HUD Nyawa Rakyat bar's background center, fill origin, and size for
+/// the given window half-extent — shared by `spawn_nyawa_bar`,
+/// `sync::sync_nyawa_bar` and `sync::reposition_hud_on_resize` so the three
+/// can't drift apart.
+pub(crate) fn nyawa_bar_layout(half: Vec2) -> (Vec2, Vec2, Vec2) {
+    let center = Vec2::new(
+        -half.x + HUD_MARGIN + NYAWA_BAR_SIZE.x / 2.0,
+        half.y - HUD_MARGIN - NYAWA_BAR_TOP_GAP,
+    );
+    (
+        center,
+        bar_fill_origin(center, NYAWA_BAR_SIZE),
+        NYAWA_BAR_SIZE,
+    )
+}
 
 pub fn spawn_camera(mut commands: Commands) {
     commands.spawn(Camera2d);
@@ -155,16 +229,61 @@ pub(crate) fn spawn_enemy_sprite(
     let to = cell_to_world(next_cell, grid_width, grid_height);
     let mut translation = from.lerp(to, enemy.progress.clamp(0.0, 1.0));
     translation.z = ENEMY_Z;
+    let enemy_size = Vec2::splat((TILE_SIZE - CELL_GAP) * 0.5);
     commands.spawn((
         Sprite {
             color: enemy_color(enemy.kind),
-            custom_size: Some(Vec2::splat((TILE_SIZE - CELL_GAP) * 0.5)),
+            custom_size: Some(enemy_size),
             ..default()
         },
         Transform::from_translation(translation),
         EnemySprite,
         PlayingUi,
     ));
+
+    // The bar is two more `EnemySprite`-tagged entities rather than children
+    // of the quad above: `sync_enemies` rebuilds the whole enemy set from
+    // `GameState` every time it changes, so anything tagged with the marker
+    // it despawns by is refreshed for free — no parent/child bookkeeping and
+    // no per-frame HP diffing.
+    let bar_center = Vec2::new(
+        translation.x,
+        translation.y + enemy_size.y / 2.0 + ENEMY_HP_BAR_GAP + ENEMY_HP_BAR_SIZE.y / 2.0,
+    );
+    commands.spawn((
+        Sprite {
+            color: BAR_BACKGROUND_COLOR,
+            custom_size: Some(ENEMY_HP_BAR_SIZE),
+            ..default()
+        },
+        Transform::from_translation(bar_center.extend(ENEMY_HP_BAR_Z)),
+        EnemySprite,
+        PlayingUi,
+    ));
+    let ratio = enemy_hp_ratio(enemy);
+    commands.spawn((
+        Sprite {
+            color: HP_BAR_EMPTY_COLOR.mix(&HP_BAR_FULL_COLOR, ratio),
+            custom_size: Some(bar_fill_size(ENEMY_HP_BAR_SIZE, ratio)),
+            anchor: Anchor::CenterLeft,
+            ..default()
+        },
+        Transform::from_translation(
+            bar_fill_origin(bar_center, ENEMY_HP_BAR_SIZE).extend(ENEMY_HP_BAR_Z + 0.01),
+        ),
+        EnemySprite,
+        PlayingUi,
+    ));
+}
+
+/// Share of an enemy's max HP still standing, `0.0..=1.0`.
+#[allow(clippy::cast_precision_loss)] // HP values are low hundreds, far below f32's mantissa
+fn enemy_hp_ratio(enemy: &EnemyUnit) -> f32 {
+    let max_hp = enemy.kind.max_hp();
+    if max_hp <= 0 {
+        return 0.0;
+    }
+    (enemy.hp.max(0) as f32 / max_hp as f32).clamp(0.0, 1.0)
 }
 
 /// Placeholder Wira art: a distinct gold quad, in the same solid-`Sprite`
@@ -213,30 +332,67 @@ pub fn spawn_wira(mut commands: Commands, level: Res<Level>) {
 #[allow(clippy::needless_pass_by_value)] // Bevy systems require Res<T> by value, not &Res<T>
 pub fn spawn_level(mut commands: Commands, level: Res<Level>) {
     let state = &level.state;
+    let gate = state.path.last().copied();
+    let nyawa = nyawa_ratio(state);
     for y in 0..state.grid_height {
         for x in 0..state.grid_width {
             let position = GridPosition { x, y };
-            let color = if state.is_path_cell(position) {
+            let is_gate = gate == Some(position);
+            let color = if is_gate {
+                gate_color(nyawa)
+            } else if state.is_path_cell(position) {
                 PATH_COLOR
             } else {
                 BUILDABLE_COLOR
             };
-            commands.spawn((
-                Sprite {
-                    color,
-                    custom_size: Some(Vec2::splat(TILE_SIZE - CELL_GAP)),
-                    ..default()
-                },
-                Transform::from_translation(cell_to_world(
-                    position,
-                    state.grid_width,
-                    state.grid_height,
-                )),
-                GridTile,
-                PlayingUi,
+            let transform = Transform::from_translation(cell_to_world(
+                position,
+                state.grid_width,
+                state.grid_height,
             ));
+            let sprite = Sprite {
+                color,
+                custom_size: Some(Vec2::splat(TILE_SIZE - CELL_GAP)),
+                ..default()
+            };
+            if is_gate {
+                commands.spawn((sprite, transform, GateTile, PlayingUi));
+            } else {
+                commands.spawn((sprite, transform, GridTile, PlayingUi));
+            }
         }
     }
+}
+
+/// Spawns the HUD's Nyawa Rakyat bar — a dark backdrop plus a proportional
+/// fill — under the HUD text. `sync::sync_nyawa_bar` resizes the fill as
+/// Nyawa Rakyat are lost; `sync::reposition_hud_on_resize` keeps both quads
+/// pinned to the window's top-left corner.
+#[allow(clippy::needless_pass_by_value)] // Bevy systems require Res<T> by value, not &Res<T>
+pub fn spawn_nyawa_bar(mut commands: Commands, level: Res<Level>, windows: Query<&Window>) {
+    let (center, fill_origin, size) = nyawa_bar_layout(window_half_extent(&windows));
+    let ratio = nyawa_ratio(&level.state);
+    commands.spawn((
+        Sprite {
+            color: BAR_BACKGROUND_COLOR,
+            custom_size: Some(size),
+            ..default()
+        },
+        Transform::from_translation(center.extend(10.0)),
+        NyawaRakyatBar,
+        PlayingUi,
+    ));
+    commands.spawn((
+        Sprite {
+            color: gate_color(ratio),
+            custom_size: Some(bar_fill_size(size, ratio)),
+            anchor: Anchor::CenterLeft,
+            ..default()
+        },
+        Transform::from_translation(fill_origin.extend(10.1)),
+        NyawaRakyatBarFill,
+        PlayingUi,
+    ));
 }
 
 /// Spawns the HUD's Emas/Nyawa Rakyat text pinned to the top of the current
@@ -279,7 +435,7 @@ pub(crate) fn hud_text(state: &GameState, selected: TowerKind) -> String {
     format!(
         "Emas: {emas}   Nyawa Rakyat: {nyawa_rakyat}   \
          [1/2] {name} ({cost} Emas, dmg {damage}, range {range})   \
-         click=build/upgrade  shift+click=sell\n\
+         click=build/info menara  shift+click=sell\n\
          {wave_line}   [Space] trigger wave early (+{EARLY_WAVE_BONUS_EMAS} Emas)\n\
          {wira_line}   [W] select Wira, click=move   [F] use skill"
     )

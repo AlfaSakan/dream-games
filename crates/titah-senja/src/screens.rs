@@ -11,15 +11,16 @@ use bevy::text::TextBounds;
 use bevy::window::WindowResized;
 
 use crate::components::{
-    AppState, ClickableSize, CurrentLevel, DialogLineText, DialogNameplateBorder,
-    DialogNameplateFill, DialogPanelBorder, DialogPanelFill, DialogPortrait, DialogPromptText,
-    DialogSpeakerText, DialogUi, EndScreenUi, Level, LevelSelectUi, Progress,
+    AppState, BuildingCloseButton, BuildingInfoPanel, BuildingInfoUi, BuildingUpgradeButton,
+    ClickableSize, CurrentLevel, DialogLineText, DialogNameplateBorder, DialogNameplateFill,
+    DialogPanelBorder, DialogPanelFill, DialogPortrait, DialogPromptText, DialogSpeakerText,
+    DialogUi, EndScreenUi, Level, LevelSelectUi, PlayingUi, Progress,
 };
 use crate::dialog::{DialogOutcome, PendingDialog, recruitment_dialog, resolution_dialog};
-use crate::game::LevelOutcome;
+use crate::game::{LevelOutcome, MAX_TOWER_TIER, PlacedTower, tower_stats};
 use crate::levels::{BABAK_I_LEVEL_COUNT, babak_1_levels};
 use crate::progress;
-use crate::render::window_half_extent;
+use crate::render::{tower_kind_label, window_half_extent};
 
 /// Baseline size for every clickable region on the level-select and
 /// victory/defeat screens, before `responsive_button_layout` scales it down
@@ -866,5 +867,247 @@ pub fn handle_dialog_click(
 pub fn despawn_dialog_screen(mut commands: Commands, query: Query<Entity, With<DialogUi>>) {
     for entity in &query {
         commands.entity(entity).despawn();
+    }
+}
+
+/// Size of the building info panel's Upgrade/Tutup buttons. Smaller than
+/// `BUTTON_SIZE` because two of them stack inside the panel's fixed
+/// `DIALOG_PANEL_HEIGHT` rather than owning a whole screen.
+const BUILDING_BUTTON_SIZE: Vec2 = Vec2::new(200.0, 52.0);
+const BUILDING_BUTTON_GAP: f32 = 12.0;
+const BUILDING_BUTTON_FONT_SIZE: f32 = 20.0;
+const BUILDING_UPGRADE_COLOR: Color = Color::srgb(0.25, 0.5, 0.3);
+/// Upgrade button color once the tower is at `MAX_TOWER_TIER` or the player
+/// can't afford the next tier — the button is still drawn (so the panel's
+/// layout doesn't jump) but clicking it is a no-op `upgrade_tower` rejection.
+const BUILDING_UPGRADE_DISABLED_COLOR: Color = Color::srgb(0.28, 0.28, 0.3);
+
+/// Where the info panel's two buttons sit inside a panel laid out by
+/// [`dialog_layout`]: stacked against its right edge, vertically centered.
+fn building_button_positions(layout: &DialogLayout) -> (Vec2, Vec2) {
+    let x = layout.panel_center.x + layout.panel_size.x / 2.0
+        - DIALOG_PANEL_PADDING
+        - BUILDING_BUTTON_SIZE.x / 2.0;
+    let half_stack = f32::midpoint(BUILDING_BUTTON_SIZE.y, BUILDING_BUTTON_GAP);
+    (
+        Vec2::new(x, layout.panel_center.y + half_stack),
+        Vec2::new(x, layout.panel_center.y - half_stack),
+    )
+}
+
+/// The panel's stats body — tier, combat numbers, and what the next tier
+/// costs — phrased in the same Indonesian domain vocabulary as the HUD.
+fn building_info_text(tower: &PlacedTower) -> String {
+    let stats = tower_stats(tower.kind, tower.tier);
+    let damage = stats.damage;
+    let range = stats.range;
+    let tier = tower.tier;
+    let next = match tower.kind.upgrade_cost(tower.tier) {
+        Some(cost) => format!("Biaya naik tingkat: {cost} Emas"),
+        None => "Sudah tingkat maksimal".to_string(),
+    };
+    format!(
+        "Tingkat: {tier}/{MAX_TOWER_TIER}\n\
+         Damage: {damage}   Jangkauan: {range}\n\
+         {next}"
+    )
+}
+
+fn spawn_building_button(
+    commands: &mut Commands,
+    label: &str,
+    color: Color,
+    center: Vec2,
+    marker: impl Bundle,
+) {
+    commands.spawn((
+        Sprite {
+            color,
+            custom_size: Some(BUILDING_BUTTON_SIZE),
+            ..default()
+        },
+        Transform::from_translation(center.extend(1.0)),
+        BuildingInfoUi,
+        PlayingUi,
+        ClickableSize(BUILDING_BUTTON_SIZE),
+        marker,
+    ));
+    commands.spawn((
+        Text2d::new(label),
+        TextFont {
+            font_size: BUILDING_BUTTON_FONT_SIZE,
+            ..default()
+        },
+        TextColor(Color::WHITE),
+        Transform::from_translation(center.extend(1.1)),
+        BuildingInfoUi,
+        PlayingUi,
+    ));
+}
+
+/// Draws the whole panel for `tower`, reusing [`dialog_layout`] so it lands
+/// in the same bottom, (nearly) full-width band the narrative dialog uses —
+/// the player already reads that strip as "the game talking to me". Every
+/// entity also carries `PlayingUi` so leaving `Playing` with the panel open
+/// tears it down along with the rest of the screen.
+fn spawn_building_info_panel(
+    commands: &mut Commands,
+    tower: &PlacedTower,
+    windows: &Query<&Window>,
+) {
+    let layout = dialog_layout(window_half_extent(windows));
+    let (upgrade_center, close_center) = building_button_positions(&layout);
+    // The stats body stops short of the button column so long lines can't
+    // wrap underneath the buttons.
+    let text_wrap_width =
+        (layout.text_wrap_width - BUILDING_BUTTON_SIZE.x - 2.0 * DIALOG_PANEL_PADDING).max(120.0);
+
+    commands.spawn((
+        Sprite {
+            color: DIALOG_PANEL_BORDER_COLOR,
+            custom_size: Some(layout.panel_size + Vec2::splat(2.0 * DIALOG_BORDER_WIDTH)),
+            ..default()
+        },
+        Transform::from_translation(layout.panel_center.extend(0.2)),
+        BuildingInfoUi,
+        PlayingUi,
+    ));
+    commands.spawn((
+        Sprite {
+            color: DIALOG_PANEL_FILL_COLOR,
+            custom_size: Some(layout.panel_size),
+            ..default()
+        },
+        Transform::from_translation(layout.panel_center.extend(0.3)),
+        BuildingInfoUi,
+        PlayingUi,
+    ));
+    commands.spawn((
+        Text2d::new(tower_kind_label(tower.kind)),
+        TextFont {
+            font_size: 24.0,
+            ..default()
+        },
+        TextColor(Color::WHITE),
+        Anchor::TopLeft,
+        Transform::from_xyz(layout.name_anchor_x, layout.name_top_y, 1.0),
+        BuildingInfoUi,
+        PlayingUi,
+    ));
+    commands.spawn((
+        Text2d::new(building_info_text(tower)),
+        TextFont {
+            font_size: 20.0,
+            ..default()
+        },
+        TextColor(Color::WHITE),
+        Anchor::TopLeft,
+        TextBounds::new_horizontal(text_wrap_width),
+        Transform::from_xyz(layout.text_x, layout.text_top_y, 1.0),
+        BuildingInfoUi,
+        PlayingUi,
+    ));
+
+    let upgradable = tower.kind.upgrade_cost(tower.tier).is_some();
+    let upgrade_color = if upgradable {
+        BUILDING_UPGRADE_COLOR
+    } else {
+        BUILDING_UPGRADE_DISABLED_COLOR
+    };
+    spawn_building_button(
+        commands,
+        "Naikkan Tingkat",
+        upgrade_color,
+        upgrade_center,
+        BuildingUpgradeButton,
+    );
+    spawn_building_button(
+        commands,
+        "Tutup",
+        END_BUTTON_COLOR,
+        close_center,
+        BuildingCloseButton,
+    );
+}
+
+/// Rebuilds the building info panel whenever it opens, closes, the window
+/// resizes, or `GameState` changes — the last one so an upgrade bought from
+/// inside the panel immediately shows its new tier and cost. Follows
+/// `sync::sync_towers`'s despawn-everything-and-respawn pattern rather than
+/// updating text in place, since the panel is a handful of entities rebuilt
+/// at most a couple of times a second.
+#[allow(clippy::needless_pass_by_value)] // Bevy systems require Res<T> by value, not &Res<T>
+pub fn sync_building_info_panel(
+    mut commands: Commands,
+    mut resize_events: EventReader<WindowResized>,
+    panel: Res<BuildingInfoPanel>,
+    level: Res<Level>,
+    windows: Query<&Window>,
+    existing: Query<Entity, With<BuildingInfoUi>>,
+) {
+    let resized = resize_events.read().next().is_some();
+    if !resized && !panel.is_changed() && !level.is_changed() {
+        return;
+    }
+    for entity in &existing {
+        commands.entity(entity).despawn();
+    }
+    let Some(cell) = panel.0 else {
+        return;
+    };
+    let Some(tower) = level.state.tower_at(cell) else {
+        return;
+    };
+    spawn_building_info_panel(&mut commands, tower, &windows);
+}
+
+/// Routes a click while the building info panel is open: Naikkan Tingkat
+/// buys the next tier (the panel stays open so the player sees the new
+/// numbers), Tutup or a click anywhere outside the panel closes it. Runs
+/// before `input::handle_grid_click`, whose panel guard keeps the same click
+/// from also hitting the grid underneath.
+#[allow(clippy::needless_pass_by_value)] // Bevy systems require Res<T> by value, not &Res<T>
+#[allow(clippy::too_many_arguments)] // Bevy systems take one param per resource/query, not a struct
+pub fn handle_building_info_click(
+    mouse: Res<ButtonInput<MouseButton>>,
+    windows: Query<&Window>,
+    cameras: Query<(&Camera, &GlobalTransform)>,
+    upgrade_buttons: Query<(&Transform, &ClickableSize), With<BuildingUpgradeButton>>,
+    close_buttons: Query<(&Transform, &ClickableSize), With<BuildingCloseButton>>,
+    mut panel: ResMut<BuildingInfoPanel>,
+    mut level: ResMut<Level>,
+) {
+    let Some(cell) = panel.0 else {
+        return;
+    };
+    let Some(point) = click_world_position(&mouse, &windows, &cameras) else {
+        return;
+    };
+    for (transform, size) in &upgrade_buttons {
+        if rect_contains(transform.translation.truncate(), size.0, point) {
+            // Same `bypass_change_detection` reasoning as
+            // `input::handle_grid_click`: a rejected upgrade (max tier, or
+            // not enough Emas) mutates nothing, so it must not mark `Level`
+            // changed and trigger a pointless redraw of every sprite.
+            let mutated = level
+                .bypass_change_detection()
+                .state
+                .upgrade_tower(cell)
+                .is_ok();
+            if mutated {
+                level.set_changed();
+            }
+            return;
+        }
+    }
+    for (transform, size) in &close_buttons {
+        if rect_contains(transform.translation.truncate(), size.0, point) {
+            panel.0 = None;
+            return;
+        }
+    }
+    let layout = dialog_layout(window_half_extent(&windows));
+    if !rect_contains(layout.panel_center, layout.panel_size, point) {
+        panel.0 = None;
     }
 }

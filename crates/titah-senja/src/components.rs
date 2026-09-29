@@ -1,6 +1,6 @@
 use bevy::prelude::*;
 
-use crate::game::{GameState, TowerKind};
+use crate::game::{GameState, GridPosition, TowerKind};
 use crate::progress::SaveData;
 
 /// Which screen is active. Drives what's spawned/despawned and which
@@ -67,6 +67,13 @@ pub struct TowerSprite;
 /// rebuild the whole set whenever `GameState.enemies` changes.
 #[derive(Component)]
 pub struct EnemySprite;
+
+/// Marker on the gate cell's sprite — the last cell of `GameState.path`,
+/// the one enemies reach to cost Nyawa Rakyat. Carried *instead of*
+/// `GridTile` so `sync_gate_tile` can recolor exactly that one cell by
+/// remaining Nyawa Rakyat without walking the whole grid.
+#[derive(Component)]
+pub struct GateTile;
 
 /// Marker on a grid-cell sprite, so it can be despawned on `OnExit(Playing)`
 /// (grid cells previously lived for the whole app lifetime; now a level
@@ -157,3 +164,37 @@ pub struct WiraSprite;
 /// transition.
 #[derive(Resource, Default)]
 pub struct WiraSelected(pub bool);
+
+/// Marker on the HUD's Nyawa Rakyat bar background quad, so
+/// `sync::reposition_hud_on_resize` can keep it pinned under the HUD text.
+#[derive(Component)]
+pub struct NyawaRakyatBar;
+
+/// Marker on the HUD's Nyawa Rakyat bar fill quad, drawn on top of
+/// `NyawaRakyatBar` and resized in place by `sync::sync_nyawa_bar`.
+#[derive(Component)]
+pub struct NyawaRakyatBarFill;
+
+/// Which tower cell the building info panel is currently describing, or
+/// `None` when no panel is open. An overlay on top of `AppState::Playing`
+/// rather than a state of its own — the simulation keeps ticking behind it —
+/// mirroring [`WiraSelected`]'s "selection mode as a resource" precedent.
+/// Reset on every `OnEnter(AppState::Playing)` (see
+/// `input::reset_building_info_panel`) so a panel can't survive a retry.
+#[derive(Resource, Default)]
+pub struct BuildingInfoPanel(pub Option<GridPosition>);
+
+/// Marker on every entity making up the building info panel, so
+/// `screens::sync_building_info_panel` can tear the whole panel down in one
+/// query before rebuilding it — the same despawn-everything-and-respawn
+/// idiom `sync::sync_towers` uses.
+#[derive(Component)]
+pub struct BuildingInfoUi;
+
+/// Marker on the building info panel's "Upgrade" button quad.
+#[derive(Component)]
+pub struct BuildingUpgradeButton;
+
+/// Marker on the building info panel's "Tutup" button quad.
+#[derive(Component)]
+pub struct BuildingCloseButton;

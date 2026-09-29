@@ -410,6 +410,11 @@ pub struct GameState {
     pub wave_phase: WavePhase,
     pub emas: u32,
     pub nyawa_rakyat: u32,
+    /// What `nyawa_rakyat` started the level at — the denominator the Bevy
+    /// layer needs to draw "how much is left" as a proportion, since
+    /// starting Nyawa Rakyat is per-level authored data (see
+    /// `levels::LevelDefinition::starting_nyawa_rakyat`), not a constant.
+    pub max_nyawa_rakyat: u32,
 }
 
 impl GameState {
@@ -815,6 +820,7 @@ mod tests {
             wave_phase: WavePhase::Finished,
             emas: 10,
             nyawa_rakyat: 5,
+            max_nyawa_rakyat: 5,
         }
     }
 

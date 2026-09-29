@@ -9,22 +9,27 @@ mod screens;
 mod sync;
 
 use bevy::prelude::*;
-use components::{AppState, CurrentLevel, Level, Progress, SelectedTowerKind, WiraSelected};
+use components::{
+    AppState, BuildingInfoPanel, CurrentLevel, Level, Progress, SelectedTowerKind, WiraSelected,
+};
 use game::TICK_DURATION_SECS;
 use input::{
-    advance_game_tick, handle_grid_click, reset_wira_selection, select_tower_kind, select_wira,
-    trigger_wave_early, trigger_wira_skill,
+    advance_game_tick, handle_grid_click, reset_building_info_panel, reset_wira_selection,
+    select_tower_kind, select_wira, trigger_wave_early, trigger_wira_skill,
 };
 use levels::babak_1_levels;
-use render::{spawn_camera, spawn_hud, spawn_level, spawn_wira};
+use render::{spawn_camera, spawn_hud, spawn_level, spawn_nyawa_bar, spawn_wira};
 use screens::{
     check_level_outcome, despawn_dialog_screen, despawn_end_screen, despawn_level_select,
-    despawn_playing, handle_dialog_click, handle_end_screen_click, handle_level_select_click,
-    reposition_dialog_on_resize, reposition_end_screen_on_resize,
+    despawn_playing, handle_building_info_click, handle_dialog_click, handle_end_screen_click,
+    handle_level_select_click, reposition_dialog_on_resize, reposition_end_screen_on_resize,
     reposition_level_select_on_resize, spawn_defeat_screen, spawn_dialog_screen,
-    spawn_level_select, spawn_victory_screen,
+    spawn_level_select, spawn_victory_screen, sync_building_info_panel,
 };
-use sync::{reposition_hud_on_resize, sync_enemies, sync_hud, sync_towers, sync_wira};
+use sync::{
+    reposition_hud_on_resize, sync_enemies, sync_gate_tile, sync_hud, sync_nyawa_bar, sync_towers,
+    sync_wira,
+};
 
 fn main() {
     App::new()
@@ -39,6 +44,7 @@ fn main() {
         .init_resource::<CurrentLevel>()
         .init_resource::<SelectedTowerKind>()
         .init_resource::<WiraSelected>()
+        .init_resource::<BuildingInfoPanel>()
         // `desktop_app()` sets `focused_mode: Reactive`, which stalls the
         // Update schedule between input events even while focused and being
         // played — see this repo's CLAUDE.md crypt-crawler postmortem #4.
@@ -77,7 +83,15 @@ fn main() {
         )
         .add_systems(
             OnEnter(AppState::Playing),
-            (spawn_level, spawn_wira, spawn_hud, reset_wira_selection).chain(),
+            (
+                spawn_level,
+                spawn_wira,
+                spawn_hud,
+                spawn_nyawa_bar,
+                reset_wira_selection,
+                reset_building_info_panel,
+            )
+                .chain(),
         )
         .add_systems(OnExit(AppState::Playing), despawn_playing)
         // Simulation ticks run on Bevy's fixed schedule, which always
@@ -98,13 +112,19 @@ fn main() {
             (
                 select_tower_kind,
                 select_wira,
+                // Runs before `handle_grid_click`, which bails out entirely
+                // while a panel is open — the panel owns the click.
+                handle_building_info_click,
                 handle_grid_click,
                 trigger_wave_early,
                 trigger_wira_skill,
                 sync_towers,
                 sync_enemies,
                 sync_wira,
+                sync_gate_tile,
+                sync_nyawa_bar,
                 sync_hud,
+                sync_building_info_panel,
                 reposition_hud_on_resize,
             )
                 .chain()

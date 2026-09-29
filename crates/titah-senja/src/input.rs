@@ -5,7 +5,7 @@
 
 use bevy::prelude::*;
 
-use crate::components::{Level, SelectedTowerKind, WiraSelected};
+use crate::components::{BuildingInfoPanel, Level, SelectedTowerKind, WiraSelected};
 use crate::game::TowerKind;
 use crate::render::world_to_cell;
 
@@ -67,6 +67,14 @@ pub fn reset_wira_selection(mut selected: ResMut<WiraSelected>) {
     selected.0 = false;
 }
 
+/// `OnEnter(AppState::Playing)`: closes any building info panel left open
+/// when the previous playthrough ended, so a fresh level doesn't start with
+/// a panel describing a tower that no longer exists (and doesn't swallow the
+/// first grid click through `handle_grid_click`'s panel guard).
+pub fn reset_building_info_panel(mut panel: ResMut<BuildingInfoPanel>) {
+    panel.0 = None;
+}
+
 /// `F` triggers Wira's active skill at his current position, mirroring
 /// `trigger_wave_early`'s `bypass_change_detection` pattern: `use_wira_skill`
 /// can `Err` (while on cooldown) without mutating state, so `Level` is only
@@ -87,11 +95,14 @@ pub fn trigger_wira_skill(keys: Res<ButtonInput<KeyCode>>, mut level: ResMut<Lev
 }
 
 /// Left click on an empty cell places the selected archetype, left click on
-/// an existing tower upgrades it, and shift + left click sells it — unless
-/// Wira is currently selected (via `select_wira`) or the click lands on
-/// Wira's own cell, in which case it moves or selects him instead (see the
-/// Wira branches below, which take precedence over tower actions).
+/// an existing tower opens its info panel (see
+/// `screens::handle_building_info_click`, which owns the upgrade itself), and
+/// shift + left click sells it — unless Wira is currently selected (via
+/// `select_wira`) or the click lands on Wira's own cell, in which case it
+/// moves or selects him instead (see the Wira branches below, which take
+/// precedence over tower actions).
 #[allow(clippy::needless_pass_by_value)] // Bevy systems require Res<T> by value, not &Res<T>
+#[allow(clippy::too_many_arguments)] // Bevy systems take one param per resource/query, not a struct
 pub fn handle_grid_click(
     buttons: Res<ButtonInput<MouseButton>>,
     keys: Res<ButtonInput<KeyCode>>,
@@ -99,9 +110,17 @@ pub fn handle_grid_click(
     cameras: Query<(&Camera, &GlobalTransform)>,
     selected: Res<SelectedTowerKind>,
     mut wira_selected: ResMut<WiraSelected>,
+    mut panel: ResMut<BuildingInfoPanel>,
     mut level: ResMut<Level>,
 ) {
     if !buttons.just_pressed(MouseButton::Left) {
+        return;
+    }
+    // While a building info panel is open it owns every click:
+    // `handle_building_info_click` (which runs first) has already routed this
+    // one to a panel button or to closing the panel, so letting it fall
+    // through here would also place/sell a tower under the panel.
+    if panel.0.is_some() {
         return;
     }
     let Ok(window) = windows.single() else {
@@ -147,6 +166,14 @@ pub fn handle_grid_click(
     let selling = keys.pressed(KeyCode::ShiftLeft) || keys.pressed(KeyCode::ShiftRight);
     let occupied = level.state.tower_at(cell).is_some();
 
+    // A plain click on a tower opens its info panel instead of upgrading it
+    // outright — the upgrade is one button press further in, inside the
+    // panel. Opening a panel is pure UI state, so `Level` stays unchanged.
+    if occupied && !selling {
+        panel.0 = Some(cell);
+        return;
+    }
+
     // Every rejection leaves `GameState` untouched, so a rejected click needs
     // no undo here — the unchanged grid/HUD *is* the feedback. Surfacing the
     // `TowerActionError` to the player belongs with the real tower panel UI.
@@ -162,8 +189,6 @@ pub fn handle_grid_click(
         // cell there is nothing to sell, so it's a no-op rather than
         // falling through to placement.
         occupied && state.sell_tower(cell).is_ok()
-    } else if occupied {
-        state.upgrade_tower(cell).is_ok()
     } else {
         state.place_tower(cell, selected.kind).is_ok()
     };
