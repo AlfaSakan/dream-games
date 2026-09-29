@@ -1,22 +1,36 @@
 mod components;
 mod game;
 mod input;
+mod levels;
+mod progress;
 mod render;
+mod screens;
 mod sync;
 
 use bevy::prelude::*;
-use components::{Level, SelectedTowerKind};
-use game::{TICK_DURATION_SECS, babak_1_level_1};
+use components::{AppState, CurrentLevel, Level, Progress, SelectedTowerKind};
+use game::TICK_DURATION_SECS;
 use input::{advance_game_tick, handle_grid_click, select_tower_kind, trigger_wave_early};
+use levels::babak_1_levels;
 use render::{spawn_camera, spawn_hud, spawn_level};
+use screens::{
+    check_level_outcome, despawn_end_screen, despawn_level_select, despawn_playing,
+    handle_end_screen_click, handle_level_select_click, spawn_defeat_screen,
+    spawn_level_select, spawn_victory_screen,
+};
 use sync::{sync_enemies, sync_hud, sync_towers};
 
 fn main() {
     App::new()
         .insert_resource(ClearColor(Color::srgb(0.1, 0.1, 0.15)))
+        // Overwritten with the chosen level's fresh `GameState` the moment a
+        // level-select card (or retry) is clicked; this initial value is
+        // never actually played.
         .insert_resource(Level {
-            state: babak_1_level_1(),
+            state: babak_1_levels()[0].build(),
         })
+        .insert_resource(Progress(progress::load()))
+        .init_resource::<CurrentLevel>()
         .init_resource::<SelectedTowerKind>()
         // `desktop_app()` sets `focused_mode: Reactive`, which stalls the
         // Update schedule between input events even while focused and being
@@ -42,12 +56,29 @@ fn main() {
             limiter: bevy_framepace::Limiter::from_framerate(60.0),
         })
         .insert_resource(Time::<Fixed>::from_seconds(f64::from(TICK_DURATION_SECS)))
-        .add_systems(Startup, (spawn_camera, spawn_level, spawn_hud).chain())
+        // Must come after `DefaultPlugins` (specifically `StatesPlugin`),
+        // which registers the `StateTransition` schedule `init_state` wires
+        // into.
+        .init_state::<AppState>()
+        .add_systems(Startup, spawn_camera)
+        .add_systems(OnEnter(AppState::LevelSelect), spawn_level_select)
+        .add_systems(OnExit(AppState::LevelSelect), despawn_level_select)
+        .add_systems(
+            Update,
+            handle_level_select_click.run_if(in_state(AppState::LevelSelect)),
+        )
+        .add_systems(OnEnter(AppState::Playing), (spawn_level, spawn_hud).chain())
+        .add_systems(OnExit(AppState::Playing), despawn_playing)
         // Simulation ticks run on Bevy's fixed schedule, which always
         // completes before `Update` in the same frame — so a tick's effects
-        // (including any wave auto-start) are visible to this frame's sync
-        // systems immediately below.
-        .add_systems(FixedUpdate, advance_game_tick)
+        // (including any wave auto-start, or the level resolving) are
+        // visible to this frame's sync/outcome systems immediately below.
+        .add_systems(
+            FixedUpdate,
+            (advance_game_tick, check_level_outcome)
+                .chain()
+                .run_if(in_state(AppState::Playing)),
+        )
         // Input mutates `Level` first (an early-trigger keystroke applies on
         // the next tick, at most `TICK_DURATION_SECS` later); the sync
         // systems then redraw from the new `GameState` in the same frame.
@@ -61,7 +92,20 @@ fn main() {
                 sync_enemies,
                 sync_hud,
             )
-                .chain(),
+                .chain()
+                .run_if(in_state(AppState::Playing)),
+        )
+        .add_systems(OnEnter(AppState::Victory), spawn_victory_screen)
+        .add_systems(OnExit(AppState::Victory), despawn_end_screen)
+        .add_systems(OnEnter(AppState::Defeat), spawn_defeat_screen)
+        .add_systems(OnExit(AppState::Defeat), despawn_end_screen)
+        .add_systems(
+            Update,
+            handle_end_screen_click.run_if(in_state(AppState::Victory)),
+        )
+        .add_systems(
+            Update,
+            handle_end_screen_click.run_if(in_state(AppState::Defeat)),
         )
         .run();
 }
