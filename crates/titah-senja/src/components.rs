@@ -72,9 +72,9 @@ pub struct EnemySprite;
 pub struct GridTile;
 
 /// Marker on every entity belonging to the `Playing` screen — grid tiles,
-/// tower/enemy sprites, and the HUD — in addition to their more specific
-/// markers, so `screens::despawn_playing` can clear the whole screen in one
-/// query rather than one per entity kind.
+/// tower/enemy sprites, Wira's sprite, and the HUD — in addition to their
+/// more specific markers, so `screens::despawn_playing` can clear the whole
+/// screen in one query rather than one per entity kind.
 #[derive(Component)]
 pub struct PlayingUi;
 
@@ -87,3 +87,18 @@ pub struct LevelSelectUi;
 /// `screens::despawn_end_screen`.
 #[derive(Component)]
 pub struct EndScreenUi;
+
+/// Marker on the sprite standing in for Wira, so `sync_wira` can find and
+/// reposition it.
+#[derive(Component)]
+pub struct WiraSprite;
+
+/// Whether Wira is currently selected for a move: set by pressing `W` or by
+/// clicking Wira's own cell, cleared after the next click resolves (success
+/// or rejection). A minimal stand-in for a "selected unit" highlight UI,
+/// mirroring `SelectedTowerKind`'s mode-selection-via-keypress precedent.
+/// Reset on every `OnEnter(AppState::Playing)` (see
+/// `input::reset_wira_selection`) so it can't leak across a retry/level
+/// transition.
+#[derive(Resource, Default)]
+pub struct WiraSelected(pub bool);

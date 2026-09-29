@@ -2,6 +2,7 @@ use bevy::prelude::*;
 
 use crate::components::{
     EnemySprite, GridTile, Level, PlayingUi, ResourceHud, SelectedTowerKind, TowerSprite,
+    WiraSprite,
 };
 use crate::game::{
     EARLY_WAVE_BONUS_EMAS, EnemyKind, EnemyUnit, GameState, GridPosition, MAX_TOWER_TIER,
@@ -17,12 +18,18 @@ const PEMANAH_COLOR: Color = Color::srgb(0.35, 0.6, 0.9);
 const PERAMPOK_COLOR: Color = Color::srgb(0.7, 0.15, 0.6);
 const PEMANAH_ENEMY_COLOR: Color = Color::srgb(0.9, 0.75, 0.2);
 const PRAJURIT_RIVAL_COLOR: Color = Color::srgb(0.6, 0.6, 0.65);
+/// Placeholder Wira art color: gold, visually distinct from every tower and
+/// enemy color above.
+const WIRA_COLOR: Color = Color::srgb(0.95, 0.85, 0.3);
 const CELL_GAP: f32 = 2.0;
 /// Enemies draw above the grid cells but below towers, so a tower standing
 /// on the same cell an enemy is passing through still reads as "in front."
 const ENEMY_Z: f32 = 0.5;
 /// Towers draw above the grid cells but below the HUD text.
 const TOWER_Z: f32 = 1.0;
+/// Wira draws above towers — he's the hero unit, so he reads as "on top"
+/// even when standing over a tower's cell.
+const WIRA_Z: f32 = 1.5;
 
 pub fn spawn_camera(mut commands: Commands) {
     commands.spawn(Camera2d);
@@ -31,7 +38,7 @@ pub fn spawn_camera(mut commands: Commands) {
 /// Converts a grid cell to a world position, centering the grid on the
 /// origin so `spawn_camera`'s default-positioned `Camera2d` frames it.
 #[allow(clippy::cast_precision_loss)] // grid coords are tile counts, far below f32's mantissa
-fn cell_to_world(position: GridPosition, grid_width: i32, grid_height: i32) -> Vec3 {
+pub(crate) fn cell_to_world(position: GridPosition, grid_width: i32, grid_height: i32) -> Vec3 {
     let origin_x = -(grid_width as f32) * TILE_SIZE / 2.0 + TILE_SIZE / 2.0;
     let origin_y = (grid_height as f32) * TILE_SIZE / 2.0 - TILE_SIZE / 2.0;
     Vec3::new(
@@ -128,6 +135,45 @@ pub(crate) fn spawn_enemy_sprite(
     ));
 }
 
+/// Placeholder Wira art: a distinct gold quad, in the same solid-`Sprite`
+/// idiom as [`spawn_tower_sprite`]/[`spawn_enemy_sprite`]. Returns the
+/// spawned entity so `sync_wira` can reposition this single, always-present
+/// sprite in place rather than despawning/respawning it.
+pub(crate) fn spawn_wira_sprite(
+    commands: &mut Commands,
+    position: GridPosition,
+    state_size: (i32, i32),
+) -> Entity {
+    let (grid_width, grid_height) = state_size;
+    let mut translation = cell_to_world(position, grid_width, grid_height);
+    translation.z = WIRA_Z;
+    commands
+        .spawn((
+            Sprite {
+                color: WIRA_COLOR,
+                custom_size: Some(Vec2::splat(TILE_SIZE - CELL_GAP)),
+                ..default()
+            },
+            Transform::from_translation(translation),
+            WiraSprite,
+            PlayingUi,
+        ))
+        .id()
+}
+
+/// Spawns Wira's placeholder sprite at his starting position, reading
+/// `GameState.wira.position` from `level` the same way [`spawn_level`] reads
+/// `GameState` for the grid.
+#[allow(clippy::needless_pass_by_value)] // Bevy systems require Res<T> by value, not &Res<T>
+pub fn spawn_wira(mut commands: Commands, level: Res<Level>) {
+    let state = &level.state;
+    spawn_wira_sprite(
+        &mut commands,
+        state.wira.position,
+        (state.grid_width, state.grid_height),
+    );
+}
+
 /// Renders every grid cell as a placeholder colored `Sprite` quad — path
 /// cells one color, buildable ground another — per the ticket's
 /// no-ASCII-glyphs decision. Towers are drawn on top by `sync_towers`;
@@ -190,14 +236,25 @@ pub(crate) fn hud_text(state: &GameState, selected: TowerKind) -> String {
     // Tier-1 numbers, so the panel stand-in shows what a fresh tower buys.
     let TowerStats { damage, range } = tower_stats(selected, 1);
     let wave_line = wave_status_text(state);
+    let wira_line = wira_status_text(state);
     let emas = state.emas;
     let nyawa_rakyat = state.nyawa_rakyat;
     format!(
         "Emas: {emas}   Nyawa Rakyat: {nyawa_rakyat}   \
          [1/2] {name} ({cost} Emas, dmg {damage}, range {range})   \
          click=build/upgrade  shift+click=sell\n\
-         {wave_line}   [Space] trigger wave early (+{EARLY_WAVE_BONUS_EMAS} Emas)"
+         {wave_line}   [Space] trigger wave early (+{EARLY_WAVE_BONUS_EMAS} Emas)\n\
+         {wira_line}   [W] select Wira, click=move   [F] use skill"
     )
+}
+
+/// Describes Wira's skill readiness for the HUD's status line.
+fn wira_status_text(state: &GameState) -> String {
+    if state.wira.skill_cooldown > 0 {
+        format!("Wira skill: cooldown {} ticks", state.wira.skill_cooldown)
+    } else {
+        "Wira skill: ready".to_string()
+    }
 }
 
 /// Describes `state.wave_phase` for the HUD's wave-status line.

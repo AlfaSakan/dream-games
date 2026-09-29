@@ -5,7 +5,7 @@
 
 use bevy::prelude::*;
 
-use crate::components::{Level, SelectedTowerKind};
+use crate::components::{Level, SelectedTowerKind, WiraSelected};
 use crate::game::TowerKind;
 use crate::render::world_to_cell;
 
@@ -49,8 +49,48 @@ pub fn select_tower_kind(keys: Res<ButtonInput<KeyCode>>, mut selected: ResMut<S
     }
 }
 
+/// `W` selects Wira for a move (the next left click on an open cell will
+/// relocate him); pressing it again cancels the selection. A minimal
+/// stand-in for clicking-and-dragging a unit icon.
+#[allow(clippy::needless_pass_by_value)] // Bevy systems require Res<T> by value, not &Res<T>
+pub fn select_wira(keys: Res<ButtonInput<KeyCode>>, mut selected: ResMut<WiraSelected>) {
+    if keys.just_pressed(KeyCode::KeyW) {
+        selected.0 = !selected.0;
+    }
+}
+
+/// `OnEnter(AppState::Playing)`: clears any leftover "Wira selected for a
+/// move" flag from a previous playthrough (retry, or a different level),
+/// so the first click in a fresh level can't be silently swallowed as a
+/// move command left over from before the screen transition.
+pub fn reset_wira_selection(mut selected: ResMut<WiraSelected>) {
+    selected.0 = false;
+}
+
+/// `F` triggers Wira's active skill at his current position, mirroring
+/// `trigger_wave_early`'s `bypass_change_detection` pattern: `use_wira_skill`
+/// can `Err` (while on cooldown) without mutating state, so `Level` is only
+/// marked changed on an actual use.
+#[allow(clippy::needless_pass_by_value)] // Bevy systems require Res<T> by value, not &Res<T>
+pub fn trigger_wira_skill(keys: Res<ButtonInput<KeyCode>>, mut level: ResMut<Level>) {
+    if !keys.just_pressed(KeyCode::KeyF) {
+        return;
+    }
+    let mutated = level
+        .bypass_change_detection()
+        .state
+        .use_wira_skill()
+        .is_ok();
+    if mutated {
+        level.set_changed();
+    }
+}
+
 /// Left click on an empty cell places the selected archetype, left click on
-/// an existing tower upgrades it, and shift + left click sells it.
+/// an existing tower upgrades it, and shift + left click sells it — unless
+/// Wira is currently selected (via `select_wira`) or the click lands on
+/// Wira's own cell, in which case it moves or selects him instead (see the
+/// Wira branches below, which take precedence over tower actions).
 #[allow(clippy::needless_pass_by_value)] // Bevy systems require Res<T> by value, not &Res<T>
 pub fn handle_grid_click(
     buttons: Res<ButtonInput<MouseButton>>,
@@ -58,6 +98,7 @@ pub fn handle_grid_click(
     windows: Query<&Window>,
     cameras: Query<(&Camera, &GlobalTransform)>,
     selected: Res<SelectedTowerKind>,
+    mut wira_selected: ResMut<WiraSelected>,
     mut level: ResMut<Level>,
 ) {
     if !buttons.just_pressed(MouseButton::Left) {
@@ -79,6 +120,29 @@ pub fn handle_grid_click(
     let Some(cell) = world_to_cell(world, level.state.grid_width, level.state.grid_height) else {
         return;
     };
+
+    // Wira interactions take precedence over tower actions on the same
+    // click: a click while Wira is selected always means "move him here"
+    // (success or rejection consumes the selection either way, so a
+    // misclick doesn't get silently stuck in "selected" mode forever); a
+    // click on Wira's own cell while not selected means "select him"
+    // instead of falling through to tower placement/upgrade on that cell.
+    if wira_selected.0 {
+        let moved = level
+            .bypass_change_detection()
+            .state
+            .move_wira(cell)
+            .is_ok();
+        if moved {
+            level.set_changed();
+        }
+        wira_selected.0 = false;
+        return;
+    }
+    if cell == level.state.wira.position {
+        wira_selected.0 = true;
+        return;
+    }
 
     let selling = keys.pressed(KeyCode::ShiftLeft) || keys.pressed(KeyCode::ShiftRight);
     let occupied = level.state.tower_at(cell).is_some();
