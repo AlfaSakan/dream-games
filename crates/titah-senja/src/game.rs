@@ -93,6 +93,19 @@ impl TowerKind {
         }
         Some(self.place_cost() * u32::from(from_tier))
     }
+
+    /// One-line flavor text shown in the building info panel.
+    #[must_use]
+    pub fn description(self) -> &'static str {
+        match self {
+            Self::MenaraTombak => {
+                "Menara jarak dekat: murah dan kuat, hanya menjangkau sel bersebelahan."
+            }
+            Self::MenaraPemanah => {
+                "Menara jarak jauh: lebih mahal dan lemah, tapi jangkauannya lebih luas."
+            }
+        }
+    }
 }
 
 /// A tower's combat numbers at a given tier. Pure data for now: no combat
@@ -390,6 +403,14 @@ pub struct GameState {
     /// `sync::spawn_attack_projectiles`'s visual feedback — nothing in
     /// `GameState` itself reads it back.
     pub wira_attack_targets: Vec<GridPosition>,
+    /// `(tower position, enemy position)` pairs each tower actually damaged
+    /// on the most recent `advance_tick` call (see
+    /// [`GameState::resolve_tower_damage`]), empty otherwise. Same purpose
+    /// as [`GameState::wira_attack_targets`]: a hand-off to
+    /// `sync::spawn_attack_projectiles` so it draws exactly the hit that
+    /// happened (single-target, since `resolve_tower_damage`) instead of
+    /// re-deriving "every enemy in range" itself.
+    pub tower_attack_targets: Vec<(GridPosition, GridPosition)>,
     /// Level-authored wave sequence (ADR-0004-style: level data, not
     /// hardcoded logic). Empty means no waves at all.
     pub waves: Vec<Wave>,
@@ -718,17 +739,26 @@ impl GameState {
         self.nyawa_rakyat = self.nyawa_rakyat.saturating_sub(nyawa_lost);
     }
 
-    /// Applies every tower's damage to every enemy within its
-    /// [`tower_stats`] range (Chebyshev distance), once per tower per
-    /// enemy — an implicit AoE-per-tick, not a single-target lock.
+    /// Applies each tower's damage to the single nearest enemy within its
+    /// [`tower_stats`] range (Chebyshev distance), once per tower per tick —
+    /// single-target, not `AoE`. Ties (equal distance) resolve to whichever
+    /// enemy comes first in `self.enemies`.
+    /// [`GameState::tower_attack_targets`] records who was just hit, purely
+    /// for `sync::spawn_attack_projectiles`'s visual feedback.
     fn resolve_tower_damage(&mut self) {
-        for enemy in &mut self.enemies {
-            for tower in &self.towers {
-                let stats = tower_stats(tower.kind, tower.tier);
-                let range = i32::try_from(stats.range).unwrap_or(i32::MAX);
-                if chebyshev_distance(tower.position, enemy.position) <= range {
-                    enemy.hp -= i32::try_from(stats.damage).unwrap_or(i32::MAX);
-                }
+        self.tower_attack_targets.clear();
+        for tower in &self.towers {
+            let stats = tower_stats(tower.kind, tower.tier);
+            let range = i32::try_from(stats.range).unwrap_or(i32::MAX);
+            let nearest = self
+                .enemies
+                .iter_mut()
+                .filter(|enemy| chebyshev_distance(tower.position, enemy.position) <= range)
+                .min_by_key(|enemy| chebyshev_distance(tower.position, enemy.position));
+            if let Some(enemy) = nearest {
+                enemy.hp -= i32::try_from(stats.damage).unwrap_or(i32::MAX);
+                self.tower_attack_targets
+                    .push((tower.position, enemy.position));
             }
         }
     }
@@ -798,6 +828,7 @@ mod tests {
                 skill_cooldown: 0,
             },
             wira_attack_targets: Vec::new(),
+            tower_attack_targets: Vec::new(),
             waves: Vec::new(),
             wave_index: 0,
             wave_timer: 0.0,
@@ -1184,7 +1215,7 @@ mod tests {
     }
 
     #[test]
-    fn tower_damage_applies_to_every_enemy_in_range_within_one_tick() {
+    fn tower_damage_applies_only_to_nearest_enemy_in_range() {
         let mut state = minimal_state();
         state.emas = 100;
         // Out of Wira's `WIRA_ATTACK_RANGE` so his automatic attack doesn't
@@ -1210,10 +1241,18 @@ mod tests {
 
         state.advance_tick(0.0);
 
-        // MenaraTombak-... no, MenaraPemanah tier 1 deals 3 damage at range 3;
-        // both enemies (Chebyshev distance 1 and 2) are within range.
+        // MenaraPemanah tier 1 deals 3 damage at range 3; both enemies
+        // (Chebyshev distance 1 and 2) are in range, but only the nearer
+        // one (distance 1) is damaged — single-target, not AoE.
         assert_eq!(state.enemies[0].hp, 7);
-        assert_eq!(state.enemies[1].hp, 7);
+        assert_eq!(state.enemies[1].hp, 10);
+        // `tower_attack_targets` (which `sync::spawn_attack_projectiles`
+        // reads to draw the projectile) must record only that same single
+        // hit, not one entry per enemy in range.
+        assert_eq!(
+            state.tower_attack_targets,
+            vec![(GridPosition { x: 0, y: 0 }, GridPosition { x: 0, y: 1 })]
+        );
     }
 
     #[test]

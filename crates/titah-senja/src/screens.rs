@@ -451,6 +451,10 @@ const DIALOG_MARGIN: f32 = 32.0;
 /// Fixed height of the bottom dialog panel, tall enough to frame the
 /// nameplate plus a couple of wrapped body-text lines and the prompt.
 const DIALOG_PANEL_HEIGHT: f32 = 200.0;
+/// Fixed height of the build-selection panel specifically — taller than
+/// [`DIALOG_PANEL_HEIGHT`] to give its horizontal row of archetype buttons
+/// room to breathe below the "Pilih Bangunan" title.
+const BUILD_SELECTION_PANEL_HEIGHT: f32 = 260.0;
 /// Space kept between the panel's border and the name/body/prompt text it
 /// encloses.
 const DIALOG_PANEL_PADDING: f32 = 24.0;
@@ -471,6 +475,18 @@ const DIALOG_NAMEPLATE_H_PADDING: f32 = 24.0;
 const DIALOG_NAMEPLATE_MIN_WIDTH: f32 = 90.0;
 /// Gap between the nameplate's bottom edge and the body text below it.
 const DIALOG_BODY_TEXT_GAP: f32 = 16.0;
+
+/// Z stack for the three `Playing`-state bottom panels (build-selection,
+/// building info, Wira info), which render alongside the live grid rather
+/// than replacing it like the narrative dialog screen does. Must clear
+/// every world-space Z in `render.rs` (`WIRA_Z` = 1.5 is the highest) so a
+/// tower/enemy/Wira standing on a grid cell the panel now covers never
+/// renders in front of it.
+const PLAYING_PANEL_BORDER_Z: f32 = 2.0;
+const PLAYING_PANEL_FILL_Z: f32 = 2.1;
+const PLAYING_PANEL_CONTENT_Z: f32 = 2.2;
+/// Button label text, drawn on top of its own button sprite.
+const PLAYING_PANEL_CONTENT_TOP_Z: f32 = 2.3;
 
 fn portrait_color(color: (u8, u8, u8)) -> Color {
     Color::srgb_u8(color.0, color.1, color.2)
@@ -493,7 +509,14 @@ struct DialogLayout {
 }
 
 fn dialog_layout(half: Vec2) -> DialogLayout {
-    let panel_size = Vec2::new(2.0 * half.x - 2.0 * DIALOG_MARGIN, DIALOG_PANEL_HEIGHT);
+    dialog_layout_with_height(half, DIALOG_PANEL_HEIGHT)
+}
+
+/// [`dialog_layout`] parameterized on panel height, so callers that need a
+/// taller (or shorter) bottom panel than [`DIALOG_PANEL_HEIGHT`] — currently
+/// just the build-selection panel — can reuse the same geometry.
+fn dialog_layout_with_height(half: Vec2, height: f32) -> DialogLayout {
+    let panel_size = Vec2::new(2.0 * half.x - 2.0 * DIALOG_MARGIN, height);
     let panel_center = Vec2::new(0.0, -half.y + DIALOG_MARGIN + panel_size.y / 2.0);
     let panel_left = panel_center.x - panel_size.x / 2.0;
     let panel_top = panel_center.y + panel_size.y / 2.0;
@@ -875,13 +898,17 @@ pub fn despawn_dialog_screen(mut commands: Commands, query: Query<Entity, With<D
     }
 }
 
-/// Size of the building info panel's Upgrade/Jual buttons (and the
-/// build-selection panel's archetype buttons, which reuse the same size).
-/// Smaller than `BUTTON_SIZE` because two of them stack inside the panel's
-/// fixed `DIALOG_PANEL_HEIGHT` rather than owning a whole screen.
+/// Size of the building info panel's Upgrade/Jual buttons (and the Wira
+/// info panel's Pindahkan button). Smaller than `BUTTON_SIZE` because two of
+/// them stack inside the panel's fixed `DIALOG_PANEL_HEIGHT` rather than
+/// owning a whole screen.
 const BUILDING_BUTTON_SIZE: Vec2 = Vec2::new(200.0, 52.0);
 const BUILDING_BUTTON_GAP: f32 = 12.0;
 const BUILDING_BUTTON_FONT_SIZE: f32 = 20.0;
+/// Size of the build-selection panel's two archetype buttons — wider/taller
+/// than `BUILDING_BUTTON_SIZE` so the two-line label (`build_option_label`)
+/// fits without overflowing into the next button.
+const BUILD_OPTION_BUTTON_SIZE: Vec2 = Vec2::new(280.0, 88.0);
 const BUILDING_UPGRADE_COLOR: Color = Color::srgb(0.25, 0.5, 0.3);
 /// Upgrade button color once the tower is at `MAX_TOWER_TIER` or the player
 /// can't afford the next tier — the button is still drawn (so the panel's
@@ -911,12 +938,14 @@ fn building_info_text(tower: &PlacedTower) -> String {
     let damage = stats.damage;
     let range = stats.range;
     let tier = tower.tier;
+    let description = tower.kind.description();
     let next = match tower.kind.upgrade_cost(tower.tier) {
         Some(cost) => format!("Biaya naik tingkat: {cost} Emas"),
         None => "Sudah tingkat maksimal".to_string(),
     };
     format!(
-        "Tingkat: {tier}/{MAX_TOWER_TIER}\n\
+        "{description}\n\
+         Tingkat: {tier}/{MAX_TOWER_TIER}\n\
          Damage: {damage}   Jangkauan: {range}\n\
          {next}"
     )
@@ -935,7 +964,7 @@ fn spawn_building_button(
             custom_size: Some(BUILDING_BUTTON_SIZE),
             ..default()
         },
-        Transform::from_translation(center.extend(1.0)),
+        Transform::from_translation(center.extend(PLAYING_PANEL_CONTENT_Z)),
         BuildingInfoUi,
         PlayingUi,
         ClickableSize(BUILDING_BUTTON_SIZE),
@@ -948,7 +977,7 @@ fn spawn_building_button(
             ..default()
         },
         TextColor(Color::WHITE),
-        Transform::from_translation(center.extend(1.1)),
+        Transform::from_translation(center.extend(PLAYING_PANEL_CONTENT_TOP_Z)),
         BuildingInfoUi,
         PlayingUi,
     ));
@@ -977,7 +1006,7 @@ fn spawn_building_info_panel(
             custom_size: Some(layout.panel_size + Vec2::splat(2.0 * DIALOG_BORDER_WIDTH)),
             ..default()
         },
-        Transform::from_translation(layout.panel_center.extend(0.2)),
+        Transform::from_translation(layout.panel_center.extend(PLAYING_PANEL_BORDER_Z)),
         BuildingInfoUi,
         PlayingUi,
     ));
@@ -987,7 +1016,7 @@ fn spawn_building_info_panel(
             custom_size: Some(layout.panel_size),
             ..default()
         },
-        Transform::from_translation(layout.panel_center.extend(0.3)),
+        Transform::from_translation(layout.panel_center.extend(PLAYING_PANEL_FILL_Z)),
         BuildingInfoUi,
         PlayingUi,
     ));
@@ -999,7 +1028,7 @@ fn spawn_building_info_panel(
         },
         TextColor(Color::WHITE),
         Anchor::TopLeft,
-        Transform::from_xyz(layout.name_anchor_x, layout.name_top_y, 1.0),
+        Transform::from_xyz(layout.name_anchor_x, layout.name_top_y, PLAYING_PANEL_CONTENT_Z),
         BuildingInfoUi,
         PlayingUi,
     ));
@@ -1012,7 +1041,7 @@ fn spawn_building_info_panel(
         TextColor(Color::WHITE),
         Anchor::TopLeft,
         TextBounds::new_horizontal(text_wrap_width),
-        Transform::from_xyz(layout.text_x, layout.text_top_y, 1.0),
+        Transform::from_xyz(layout.text_x, layout.text_top_y, PLAYING_PANEL_CONTENT_Z),
         BuildingInfoUi,
         PlayingUi,
     ));
@@ -1171,7 +1200,7 @@ fn spawn_wira_info_panel(commands: &mut Commands, wira: &WiraState, windows: &Qu
             custom_size: Some(layout.panel_size + Vec2::splat(2.0 * DIALOG_BORDER_WIDTH)),
             ..default()
         },
-        Transform::from_translation(layout.panel_center.extend(0.2)),
+        Transform::from_translation(layout.panel_center.extend(PLAYING_PANEL_BORDER_Z)),
         WiraInfoUi,
         PlayingUi,
     ));
@@ -1181,7 +1210,7 @@ fn spawn_wira_info_panel(commands: &mut Commands, wira: &WiraState, windows: &Qu
             custom_size: Some(layout.panel_size),
             ..default()
         },
-        Transform::from_translation(layout.panel_center.extend(0.3)),
+        Transform::from_translation(layout.panel_center.extend(PLAYING_PANEL_FILL_Z)),
         WiraInfoUi,
         PlayingUi,
     ));
@@ -1193,7 +1222,7 @@ fn spawn_wira_info_panel(commands: &mut Commands, wira: &WiraState, windows: &Qu
         },
         TextColor(Color::WHITE),
         Anchor::TopLeft,
-        Transform::from_xyz(layout.name_anchor_x, layout.name_top_y, 1.0),
+        Transform::from_xyz(layout.name_anchor_x, layout.name_top_y, PLAYING_PANEL_CONTENT_Z),
         WiraInfoUi,
         PlayingUi,
     ));
@@ -1206,7 +1235,7 @@ fn spawn_wira_info_panel(commands: &mut Commands, wira: &WiraState, windows: &Qu
         TextColor(Color::WHITE),
         Anchor::TopLeft,
         TextBounds::new_horizontal(text_wrap_width),
-        Transform::from_xyz(layout.text_x, layout.text_top_y, 1.0),
+        Transform::from_xyz(layout.text_x, layout.text_top_y, PLAYING_PANEL_CONTENT_Z),
         WiraInfoUi,
         PlayingUi,
     ));
@@ -1278,6 +1307,20 @@ pub fn handle_wira_info_click(
     panel.0 = false;
 }
 
+/// Where the build-selection panel's two archetype buttons sit: a
+/// horizontal row starting at the panel's left content edge (the same
+/// `text_x` anchor the "Pilih Bangunan" title uses), vertically centered in
+/// the body area below the title rather than hugging it — so a taller panel
+/// doesn't just leave dead space between the row and the bottom border.
+fn build_option_positions(layout: &DialogLayout) -> (Vec2, Vec2) {
+    let panel_bottom = layout.panel_center.y - layout.panel_size.y / 2.0;
+    let body_bottom = panel_bottom + DIALOG_PANEL_PADDING;
+    let row_y = f32::midpoint(layout.text_top_y, body_bottom);
+    let first_x = layout.text_x + BUILD_OPTION_BUTTON_SIZE.x / 2.0;
+    let second_x = first_x + BUILD_OPTION_BUTTON_SIZE.x + BUILDING_BUTTON_GAP;
+    (Vec2::new(first_x, row_y), Vec2::new(second_x, row_y))
+}
+
 /// A build-option button's label: archetype name plus tier-1 cost/damage/
 /// range, in the same vocabulary as [`building_info_text`] and the HUD line
 /// it replaces.
@@ -1298,13 +1341,13 @@ fn spawn_build_option_button(
     commands.spawn((
         Sprite {
             color,
-            custom_size: Some(BUILDING_BUTTON_SIZE),
+            custom_size: Some(BUILD_OPTION_BUTTON_SIZE),
             ..default()
         },
-        Transform::from_translation(center.extend(1.0)),
+        Transform::from_translation(center.extend(PLAYING_PANEL_CONTENT_Z)),
         BuildSelectionUi,
         PlayingUi,
-        ClickableSize(BUILDING_BUTTON_SIZE),
+        ClickableSize(BUILD_OPTION_BUTTON_SIZE),
         BuildOptionButton(kind),
     ));
     commands.spawn((
@@ -1314,7 +1357,8 @@ fn spawn_build_option_button(
             ..default()
         },
         TextColor(Color::WHITE),
-        Transform::from_translation(center.extend(1.1)),
+        TextBounds::new_horizontal(BUILD_OPTION_BUTTON_SIZE.x - 16.0),
+        Transform::from_translation(center.extend(PLAYING_PANEL_CONTENT_TOP_Z)),
         BuildSelectionUi,
         PlayingUi,
     ));
@@ -1327,8 +1371,8 @@ fn spawn_build_option_button(
 /// `handle_build_selection_click` still calls `GameState::place_tower`,
 /// which is the single source of truth for affordability.
 fn spawn_build_selection_panel(commands: &mut Commands, emas: u32, windows: &Query<&Window>) {
-    let layout = dialog_layout(window_half_extent(windows));
-    let (tombak_center, pemanah_center) = building_button_positions(&layout);
+    let layout = dialog_layout_with_height(window_half_extent(windows), BUILD_SELECTION_PANEL_HEIGHT);
+    let (tombak_center, pemanah_center) = build_option_positions(&layout);
 
     commands.spawn((
         Sprite {
@@ -1336,7 +1380,7 @@ fn spawn_build_selection_panel(commands: &mut Commands, emas: u32, windows: &Que
             custom_size: Some(layout.panel_size + Vec2::splat(2.0 * DIALOG_BORDER_WIDTH)),
             ..default()
         },
-        Transform::from_translation(layout.panel_center.extend(0.2)),
+        Transform::from_translation(layout.panel_center.extend(PLAYING_PANEL_BORDER_Z)),
         BuildSelectionUi,
         PlayingUi,
     ));
@@ -1346,7 +1390,7 @@ fn spawn_build_selection_panel(commands: &mut Commands, emas: u32, windows: &Que
             custom_size: Some(layout.panel_size),
             ..default()
         },
-        Transform::from_translation(layout.panel_center.extend(0.3)),
+        Transform::from_translation(layout.panel_center.extend(PLAYING_PANEL_FILL_Z)),
         BuildSelectionUi,
         PlayingUi,
     ));
@@ -1358,7 +1402,7 @@ fn spawn_build_selection_panel(commands: &mut Commands, emas: u32, windows: &Que
         },
         TextColor(Color::WHITE),
         Anchor::TopLeft,
-        Transform::from_xyz(layout.name_anchor_x, layout.name_top_y, 1.0),
+        Transform::from_xyz(layout.name_anchor_x, layout.name_top_y, PLAYING_PANEL_CONTENT_Z),
         BuildSelectionUi,
         PlayingUi,
     ));
@@ -1446,7 +1490,7 @@ pub fn handle_build_selection_click(
             return;
         }
     }
-    let layout = dialog_layout(window_half_extent(&windows));
+    let layout = dialog_layout_with_height(window_half_extent(&windows), BUILD_SELECTION_PANEL_HEIGHT);
     if !rect_contains(layout.panel_center, layout.panel_size, point) {
         panel.0 = None;
     }
