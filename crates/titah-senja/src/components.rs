@@ -111,6 +111,13 @@ pub struct DialogSpeakerText;
 #[derive(Component)]
 pub struct DialogLineText;
 
+/// The actual on-screen size a level-select card or victory/defeat button
+/// was spawned at, since both scale down from `screens::BUTTON_SIZE` to fit
+/// small windows — `screens::rect_contains` hit-tests against this instead
+/// of the constant, so clicks stay accurate after scaling.
+#[derive(Component, Clone, Copy)]
+pub struct ClickableSize(pub Vec2);
+
 /// Marker on the sprite standing in for Wira, so `sync_wira` can find and
 /// reposition it.
 #[derive(Component)]

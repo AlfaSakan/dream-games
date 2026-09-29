@@ -20,9 +20,11 @@ use render::{spawn_camera, spawn_hud, spawn_level, spawn_wira};
 use screens::{
     check_level_outcome, despawn_dialog_screen, despawn_end_screen, despawn_level_select,
     despawn_playing, handle_dialog_click, handle_end_screen_click, handle_level_select_click,
-    spawn_defeat_screen, spawn_dialog_screen, spawn_level_select, spawn_victory_screen,
+    reposition_dialog_on_resize, reposition_end_screen_on_resize,
+    reposition_level_select_on_resize, spawn_defeat_screen, spawn_dialog_screen,
+    spawn_level_select, spawn_victory_screen,
 };
-use sync::{sync_enemies, sync_hud, sync_towers, sync_wira};
+use sync::{reposition_hud_on_resize, sync_enemies, sync_hud, sync_towers, sync_wira};
 
 fn main() {
     App::new()
@@ -70,7 +72,8 @@ fn main() {
         .add_systems(OnExit(AppState::LevelSelect), despawn_level_select)
         .add_systems(
             Update,
-            handle_level_select_click.run_if(in_state(AppState::LevelSelect)),
+            (handle_level_select_click, reposition_level_select_on_resize)
+                .run_if(in_state(AppState::LevelSelect)),
         )
         .add_systems(
             OnEnter(AppState::Playing),
@@ -102,6 +105,7 @@ fn main() {
                 sync_enemies,
                 sync_wira,
                 sync_hud,
+                reposition_hud_on_resize,
             )
                 .chain()
                 .run_if(in_state(AppState::Playing)),
@@ -110,7 +114,7 @@ fn main() {
         .add_systems(OnExit(AppState::Dialog), despawn_dialog_screen)
         .add_systems(
             Update,
-            handle_dialog_click.run_if(in_state(AppState::Dialog)),
+            (handle_dialog_click, reposition_dialog_on_resize).run_if(in_state(AppState::Dialog)),
         )
         .add_systems(OnEnter(AppState::Victory), spawn_victory_screen)
         .add_systems(OnExit(AppState::Victory), despawn_end_screen)
@@ -118,11 +122,13 @@ fn main() {
         .add_systems(OnExit(AppState::Defeat), despawn_end_screen)
         .add_systems(
             Update,
-            handle_end_screen_click.run_if(in_state(AppState::Victory)),
+            (handle_end_screen_click, reposition_end_screen_on_resize)
+                .run_if(in_state(AppState::Victory)),
         )
         .add_systems(
             Update,
-            handle_end_screen_click.run_if(in_state(AppState::Defeat)),
+            (handle_end_screen_click, reposition_end_screen_on_resize)
+                .run_if(in_state(AppState::Defeat)),
         )
         .run();
 }

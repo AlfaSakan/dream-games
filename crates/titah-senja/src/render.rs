@@ -1,4 +1,6 @@
 use bevy::prelude::*;
+use bevy::sprite::Anchor;
+use bevy::text::TextBounds;
 
 use crate::components::{
     EnemySprite, GridTile, Level, PlayingUi, ResourceHud, SelectedTowerKind, TowerSprite,
@@ -10,6 +12,34 @@ use crate::game::{
 };
 
 pub const TILE_SIZE: f32 = 48.0;
+
+/// Fallback window half-extent (world units == screen pixels — every camera
+/// in this crate is a bare `Camera2d` with no custom projection) used when
+/// the primary window can't be queried yet, matching `main.rs`'s unset
+/// `resolution` default (Bevy's own ~1280x720 default window size).
+const DEFAULT_WINDOW_HALF_EXTENT: Vec2 = Vec2::new(1280.0 / 2.0, 720.0 / 2.0);
+
+/// Margin, in world units, kept between the HUD text and the window edge.
+const HUD_MARGIN: f32 = 24.0;
+
+/// Half the primary window's size in world units — the single quantity every
+/// screen-relative layout in this crate (HUD, dialog, level-select,
+/// victory/defeat) derives its positions and wrap widths from.
+pub(crate) fn window_half_extent(windows: &Query<&Window>) -> Vec2 {
+    windows
+        .single()
+        .map(|window| Vec2::new(window.width(), window.height()) / 2.0)
+        .unwrap_or(DEFAULT_WINDOW_HALF_EXTENT)
+}
+
+/// Where the HUD text's anchor point and wrap width should sit for the given
+/// window half-extent — shared by `spawn_hud` and `sync::reposition_hud_on_resize`
+/// so the two can't drift apart.
+pub(crate) fn hud_layout(half: Vec2) -> (Vec3, TextBounds) {
+    let position = Vec3::new(0.0, half.y - HUD_MARGIN, 10.0);
+    let bounds = TextBounds::new_horizontal((2.0 * (half.x - HUD_MARGIN)).max(160.0));
+    (position, bounds)
+}
 
 const BUILDABLE_COLOR: Color = Color::srgb(0.25, 0.3, 0.22);
 const PATH_COLOR: Color = Color::srgb(0.55, 0.42, 0.24);
@@ -209,12 +239,19 @@ pub fn spawn_level(mut commands: Commands, level: Res<Level>) {
     }
 }
 
-/// Spawns the HUD's Emas/Nyawa Rakyat text above the grid, sourced from
-/// `GameState` (`sync_hud` keeps it in sync once those values change).
+/// Spawns the HUD's Emas/Nyawa Rakyat text pinned to the top of the current
+/// window, sourced from `GameState` (`sync_hud` keeps its text in sync once
+/// those values change; `sync::reposition_hud_on_resize` keeps its position
+/// and wrap width in sync with the window's actual size).
 #[allow(clippy::needless_pass_by_value)] // Bevy systems require Res<T> by value, not &Res<T>
-#[allow(clippy::cast_precision_loss)] // grid_height is a tile count, far below f32's mantissa
-pub fn spawn_hud(mut commands: Commands, level: Res<Level>, selected: Res<SelectedTowerKind>) {
+pub fn spawn_hud(
+    mut commands: Commands,
+    level: Res<Level>,
+    selected: Res<SelectedTowerKind>,
+    windows: Query<&Window>,
+) {
     let state = &level.state;
+    let (position, bounds) = hud_layout(window_half_extent(&windows));
     commands.spawn((
         Text2d::new(hud_text(state, selected.kind)),
         TextFont {
@@ -222,11 +259,9 @@ pub fn spawn_hud(mut commands: Commands, level: Res<Level>, selected: Res<Select
             ..default()
         },
         TextColor(Color::WHITE),
-        Transform::from_translation(Vec3::new(
-            0.0,
-            (state.grid_height as f32) * TILE_SIZE / 2.0 + TILE_SIZE * 0.5,
-            10.0,
-        )),
+        Anchor::TopCenter,
+        bounds,
+        Transform::from_translation(position),
         ResourceHud,
         PlayingUi,
     ));

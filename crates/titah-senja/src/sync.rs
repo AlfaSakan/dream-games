@@ -1,9 +1,13 @@
 use bevy::prelude::*;
+use bevy::text::TextBounds;
+use bevy::window::WindowResized;
 
 use crate::components::{
     EnemySprite, Level, ResourceHud, SelectedTowerKind, TowerSprite, WiraSprite,
 };
-use crate::render::{cell_to_world, hud_text, spawn_enemy_sprite, spawn_tower_sprite};
+use crate::render::{
+    cell_to_world, hud_layout, hud_text, spawn_enemy_sprite, spawn_tower_sprite, window_half_extent,
+};
 
 /// Keeps the Emas/Nyawa Rakyat HUD text in sync with `GameState`, and with
 /// which Tower Archetype is currently selected for placement.
@@ -20,6 +24,26 @@ pub fn sync_hud(
         return;
     };
     text.0 = hud_text(&level.state, selected.kind);
+}
+
+/// Keeps the HUD's position and wrap width matched to the window's current
+/// size — `sync_hud` only reacts to `Level`/`SelectedTowerKind` changes, so a
+/// live window resize needs its own trigger to keep the HUD from drifting
+/// outside the new bounds. Bails out immediately on a frame with no resize.
+pub fn reposition_hud_on_resize(
+    mut resize_events: EventReader<WindowResized>,
+    windows: Query<&Window>,
+    mut query: Query<(&mut Transform, &mut TextBounds), With<ResourceHud>>,
+) {
+    if resize_events.read().next().is_none() {
+        return;
+    }
+    let Ok((mut transform, mut bounds)) = query.single_mut() else {
+        return;
+    };
+    let (position, new_bounds) = hud_layout(window_half_extent(&windows));
+    transform.translation = position;
+    *bounds = new_bounds;
 }
 
 /// Redraws the tower sprites whenever `GameState.towers` changes. Placement,

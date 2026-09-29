@@ -6,20 +6,52 @@
 //! `Cargo.toml` deliberately trims (see its resource-usage comment).
 
 use bevy::prelude::*;
+use bevy::sprite::Anchor;
+use bevy::text::TextBounds;
+use bevy::window::WindowResized;
 
 use crate::components::{
-    AppState, CurrentLevel, DialogLineText, DialogPortrait, DialogSpeakerText, DialogUi,
-    EndScreenUi, Level, LevelSelectUi, Progress,
+    AppState, ClickableSize, CurrentLevel, DialogLineText, DialogPortrait, DialogSpeakerText,
+    DialogUi, EndScreenUi, Level, LevelSelectUi, Progress,
 };
 use crate::dialog::{DialogOutcome, PendingDialog, recruitment_dialog, resolution_dialog};
 use crate::game::LevelOutcome;
 use crate::levels::{BABAK_I_LEVEL_COUNT, babak_1_levels};
 use crate::progress;
+use crate::render::window_half_extent;
 
-/// Shared size for every clickable region on the level-select and
-/// victory/defeat screens.
+/// Baseline size for every clickable region on the level-select and
+/// victory/defeat screens, before `responsive_button_layout` scales it down
+/// to fit a smaller window.
 const BUTTON_SIZE: Vec2 = Vec2::new(320.0, 80.0);
 const BUTTON_GAP: f32 = 24.0;
+/// Margin kept between the button stack and the window's edges.
+const BUTTON_MARGIN: f32 = 32.0;
+/// Buttons/labels never shrink below this fraction of `BUTTON_SIZE`/their
+/// baseline font size, so they stay legible on a tiny window.
+const MIN_BUTTON_SCALE: f32 = 0.5;
+/// Baseline label font size for a level-select card / end-screen button —
+/// scales by the same factor as the button size.
+const BUTTON_FONT_SIZE: f32 = 24.0;
+/// Baseline font size for the victory/defeat screen's title.
+const END_TITLE_FONT_SIZE: f32 = 48.0;
+
+/// Scale factor + resulting size/gap for a vertical stack of `stack_len`
+/// buttons at the given window half-extent, so the whole stack fits inside
+/// the window both horizontally (button width) and vertically (total stack
+/// height). Shared by level-select and victory/defeat spawning/resizing so
+/// they scale identically.
+#[allow(clippy::cast_precision_loss)] // stack_len is tiny (levels/buttons count), far below f32's mantissa
+fn responsive_button_layout(half: Vec2, stack_len: usize) -> (Vec2, f32, f32) {
+    let available_width = (2.0 * half.x - 2.0 * BUTTON_MARGIN).max(1.0);
+    let available_height = (2.0 * half.y - 2.0 * BUTTON_MARGIN).max(1.0);
+    let baseline_stack_height =
+        stack_len as f32 * BUTTON_SIZE.y + (stack_len.saturating_sub(1)) as f32 * BUTTON_GAP;
+    let scale = (available_width / BUTTON_SIZE.x)
+        .min(available_height / baseline_stack_height.max(1.0))
+        .clamp(MIN_BUTTON_SCALE, 1.0);
+    (BUTTON_SIZE * scale, BUTTON_GAP * scale, scale)
+}
 
 const LOCKED_COLOR: Color = Color::srgb(0.2, 0.2, 0.22);
 const UNLOCKED_COLOR: Color = Color::srgb(0.25, 0.35, 0.5);
@@ -64,8 +96,16 @@ fn click_world_position(
 
 /// Spawns one level card + label, stacked vertically and centered, colored
 /// by lock/clear state so replayable-but-cleared levels read differently
-/// from a fresh unlocked one.
-fn spawn_level_card(commands: &mut Commands, index: usize, y: f32, progress: &Progress) {
+/// from a fresh unlocked one. `size`/`font_scale` come from
+/// `responsive_button_layout` so the card fits the current window.
+fn spawn_level_card(
+    commands: &mut Commands,
+    index: usize,
+    y: f32,
+    progress: &Progress,
+    size: Vec2,
+    font_scale: f32,
+) {
     let unlocked = progress.0.is_unlocked(index);
     let cleared = progress.0.cleared.get(index).copied().unwrap_or(false);
     let (color, label) = match (unlocked, cleared) {
@@ -80,17 +120,18 @@ fn spawn_level_card(commands: &mut Commands, index: usize, y: f32, progress: &Pr
     commands.spawn((
         Sprite {
             color,
-            custom_size: Some(BUTTON_SIZE),
+            custom_size: Some(size),
             ..default()
         },
         Transform::from_xyz(0.0, y, 0.0),
         LevelSelectUi,
         LevelCard { index },
+        ClickableSize(size),
     ));
     commands.spawn((
         Text2d::new(label),
         TextFont {
-            font_size: 24.0,
+            font_size: BUTTON_FONT_SIZE * font_scale,
             ..default()
         },
         TextColor(Color::WHITE),
@@ -100,16 +141,52 @@ fn spawn_level_card(commands: &mut Commands, index: usize, y: f32, progress: &Pr
 }
 
 /// `OnEnter(AppState::LevelSelect)`: draws one card per Babak I level,
-/// locked/unlocked/cleared per `Progress`.
+/// locked/unlocked/cleared per `Progress`, scaled to fit the current window.
 #[allow(clippy::needless_pass_by_value)] // Bevy systems require Res<T> by value, not &Res<T>
 #[allow(clippy::cast_precision_loss)] // level count is tiny (3), far below f32's mantissa
-pub fn spawn_level_select(mut commands: Commands, progress: Res<Progress>) {
+pub fn spawn_level_select(
+    mut commands: Commands,
+    progress: Res<Progress>,
+    windows: Query<&Window>,
+) {
     let levels = babak_1_levels();
-    let step = BUTTON_SIZE.y + BUTTON_GAP;
+    let (size, gap, font_scale) =
+        responsive_button_layout(window_half_extent(&windows), levels.len());
+    let step = size.y + gap;
     let top = (levels.len() as f32 - 1.0) / 2.0 * step;
     for index in 0..levels.len() {
         let y = top - index as f32 * step;
-        spawn_level_card(&mut commands, index, y, &progress);
+        spawn_level_card(&mut commands, index, y, &progress, size, font_scale);
+    }
+}
+
+/// `OnEnter`-equivalent rebuild triggered by a live window resize: despawns
+/// and respawns every level-select card at the new window's scale. Cheap
+/// since this screen's content is small and static between resizes.
+#[allow(clippy::needless_pass_by_value)] // Bevy systems require Res<T> by value, not &Res<T>
+pub fn reposition_level_select_on_resize(
+    mut commands: Commands,
+    mut resize_events: EventReader<WindowResized>,
+    existing: Query<Entity, With<LevelSelectUi>>,
+    progress: Res<Progress>,
+    windows: Query<&Window>,
+) {
+    if resize_events.read().next().is_none() {
+        return;
+    }
+    for entity in &existing {
+        commands.entity(entity).despawn();
+    }
+    let levels = babak_1_levels();
+    let (size, gap, font_scale) =
+        responsive_button_layout(window_half_extent(&windows), levels.len());
+    let step = size.y + gap;
+    #[allow(clippy::cast_precision_loss)] // level count is tiny (3), far below f32's mantissa
+    let top = (levels.len() as f32 - 1.0) / 2.0 * step;
+    for index in 0..levels.len() {
+        #[allow(clippy::cast_precision_loss)] // level count is tiny (3), far below f32's mantissa
+        let y = top - index as f32 * step;
+        spawn_level_card(&mut commands, index, y, &progress, size, font_scale);
     }
 }
 
@@ -122,7 +199,7 @@ pub fn handle_level_select_click(
     mouse: Res<ButtonInput<MouseButton>>,
     windows: Query<&Window>,
     cameras: Query<(&Camera, &GlobalTransform)>,
-    cards: Query<(&LevelCard, &Transform)>,
+    cards: Query<(&LevelCard, &Transform, &ClickableSize)>,
     progress: Res<Progress>,
     mut current_level: ResMut<CurrentLevel>,
     mut level: ResMut<Level>,
@@ -131,8 +208,8 @@ pub fn handle_level_select_click(
     let Some(point) = click_world_position(&mouse, &windows, &cameras) else {
         return;
     };
-    for (card, transform) in &cards {
-        if !rect_contains(transform.translation.truncate(), BUTTON_SIZE, point) {
+    for (card, transform, size) in &cards {
+        if !rect_contains(transform.translation.truncate(), size.0, point) {
             continue;
         }
         if !progress.0.is_unlocked(card.index) {
@@ -206,21 +283,34 @@ pub fn despawn_playing(
     }
 }
 
-fn spawn_end_button(commands: &mut Commands, label: &str, action: EndScreenButton, y: f32) {
+/// Number of stacked elements on the end screen (title + 2 buttons), used by
+/// `responsive_button_layout` to make sure the whole screen — not just the
+/// two buttons — fits inside the window.
+const END_SCREEN_STACK_LEN: usize = 3;
+
+fn spawn_end_button(
+    commands: &mut Commands,
+    label: &str,
+    action: EndScreenButton,
+    y: f32,
+    size: Vec2,
+    font_scale: f32,
+) {
     commands.spawn((
         Sprite {
             color: END_BUTTON_COLOR,
-            custom_size: Some(BUTTON_SIZE),
+            custom_size: Some(size),
             ..default()
         },
         Transform::from_xyz(0.0, y, 0.0),
         EndScreenUi,
         action,
+        ClickableSize(size),
     ));
     commands.spawn((
         Text2d::new(label),
         TextFont {
-            font_size: 24.0,
+            font_size: BUTTON_FONT_SIZE * font_scale,
             ..default()
         },
         TextColor(Color::WHITE),
@@ -229,34 +319,74 @@ fn spawn_end_button(commands: &mut Commands, label: &str, action: EndScreenButto
     ));
 }
 
-fn spawn_end_screen(commands: &mut Commands, title: &str, accent: Color) {
+fn spawn_end_screen(commands: &mut Commands, title: &str, accent: Color, windows: &Query<&Window>) {
+    let (size, gap, font_scale) =
+        responsive_button_layout(window_half_extent(windows), END_SCREEN_STACK_LEN);
     commands.spawn((
         Text2d::new(title),
         TextFont {
-            font_size: 48.0,
+            font_size: END_TITLE_FONT_SIZE * font_scale,
             ..default()
         },
         TextColor(accent),
-        Transform::from_xyz(0.0, BUTTON_SIZE.y + BUTTON_GAP * 3.0, 1.0),
+        Transform::from_xyz(0.0, size.y + gap * 3.0, 1.0),
         EndScreenUi,
     ));
-    spawn_end_button(commands, "Main Lagi", EndScreenButton::Retry, 0.0);
+    spawn_end_button(
+        commands,
+        "Main Lagi",
+        EndScreenButton::Retry,
+        0.0,
+        size,
+        font_scale,
+    );
     spawn_end_button(
         commands,
         "Pilih Level",
         EndScreenButton::BackToSelect,
-        -(BUTTON_SIZE.y + BUTTON_GAP),
+        -(size.y + gap),
+        size,
+        font_scale,
     );
 }
 
 /// `OnEnter(AppState::Victory)`.
-pub fn spawn_victory_screen(mut commands: Commands) {
-    spawn_end_screen(&mut commands, "Kemenangan!", VICTORY_COLOR);
+#[allow(clippy::needless_pass_by_value)] // Bevy systems require Res<T> by value, not &Res<T>
+pub fn spawn_victory_screen(mut commands: Commands, windows: Query<&Window>) {
+    spawn_end_screen(&mut commands, "Kemenangan!", VICTORY_COLOR, &windows);
 }
 
 /// `OnEnter(AppState::Defeat)`.
-pub fn spawn_defeat_screen(mut commands: Commands) {
-    spawn_end_screen(&mut commands, "Kekalahan", DEFEAT_COLOR);
+#[allow(clippy::needless_pass_by_value)] // Bevy systems require Res<T> by value, not &Res<T>
+pub fn spawn_defeat_screen(mut commands: Commands, windows: Query<&Window>) {
+    spawn_end_screen(&mut commands, "Kekalahan", DEFEAT_COLOR, &windows);
+}
+
+/// `OnEnter`-equivalent rebuild triggered by a live window resize while a
+/// victory/defeat screen is showing: despawns and respawns it at the new
+/// window's scale, using the current `AppState` to know which title/accent
+/// to rebuild with (neither is otherwise stored once spawned).
+#[allow(clippy::needless_pass_by_value)] // Bevy systems require Res<T> by value, not &Res<T>
+pub fn reposition_end_screen_on_resize(
+    mut commands: Commands,
+    mut resize_events: EventReader<WindowResized>,
+    existing: Query<Entity, With<EndScreenUi>>,
+    windows: Query<&Window>,
+    app_state: Res<State<AppState>>,
+) {
+    if resize_events.read().next().is_none() {
+        return;
+    }
+    for entity in &existing {
+        commands.entity(entity).despawn();
+    }
+    match app_state.get() {
+        AppState::Victory => {
+            spawn_end_screen(&mut commands, "Kemenangan!", VICTORY_COLOR, &windows);
+        }
+        AppState::Defeat => spawn_end_screen(&mut commands, "Kekalahan", DEFEAT_COLOR, &windows),
+        _ => {}
+    }
 }
 
 /// Click handling shared by `Victory` and `Defeat`: retry rebuilds the same
@@ -268,7 +398,7 @@ pub fn handle_end_screen_click(
     mouse: Res<ButtonInput<MouseButton>>,
     windows: Query<&Window>,
     cameras: Query<(&Camera, &GlobalTransform)>,
-    buttons: Query<(&EndScreenButton, &Transform)>,
+    buttons: Query<(&EndScreenButton, &Transform, &ClickableSize)>,
     current_level: Res<CurrentLevel>,
     mut level: ResMut<Level>,
     mut next_state: ResMut<NextState<AppState>>,
@@ -276,8 +406,8 @@ pub fn handle_end_screen_click(
     let Some(point) = click_world_position(&mouse, &windows, &cameras) else {
         return;
     };
-    for (action, transform) in &buttons {
-        if !rect_contains(transform.translation.truncate(), BUTTON_SIZE, point) {
+    for (action, transform, size) in &buttons {
+        if !rect_contains(transform.translation.truncate(), size.0, point) {
             continue;
         }
         match action {
@@ -307,11 +437,39 @@ pub fn despawn_end_screen(mut commands: Commands, query: Query<Entity, With<EndS
 }
 
 const DIALOG_PORTRAIT_SIZE: Vec2 = Vec2::new(160.0, 160.0);
-const DIALOG_PORTRAIT_X: f32 = -220.0;
-const DIALOG_TEXT_X: f32 = -60.0;
+/// Margin kept between the dialog block and the window's left/right edges.
+const DIALOG_MARGIN: f32 = 32.0;
+/// Gap between the portrait's right edge and the speaker/body text block.
+const DIALOG_TEXT_GAP: f32 = 20.0;
+/// Caps how far left the portrait moves on a wide window, so the dialog
+/// keeps roughly its original look at common resolutions instead of
+/// drifting toward the far edge of an ultrawide window.
+const DIALOG_PORTRAIT_MAX_LEFT: f32 = -260.0;
 
 fn portrait_color(color: (u8, u8, u8)) -> Color {
     Color::srgb_u8(color.0, color.1, color.2)
+}
+
+/// Dialog layout derived from the window's current half-extent. Replaces
+/// the old fixed `DIALOG_PORTRAIT_X`/`DIALOG_TEXT_X` pixel constants so the
+/// portrait/speaker/body block stays inside the window at any size, and the
+/// body text has a concrete width to wrap against.
+struct DialogLayout {
+    portrait_x: f32,
+    text_x: f32,
+    text_wrap_width: f32,
+}
+
+fn dialog_layout(half: Vec2) -> DialogLayout {
+    let portrait_half_w = DIALOG_PORTRAIT_SIZE.x / 2.0;
+    let portrait_x = (-half.x + DIALOG_MARGIN + portrait_half_w).max(DIALOG_PORTRAIT_MAX_LEFT);
+    let text_x = portrait_x + portrait_half_w + DIALOG_TEXT_GAP;
+    let text_wrap_width = (half.x - DIALOG_MARGIN - text_x).max(120.0);
+    DialogLayout {
+        portrait_x,
+        text_x,
+        text_wrap_width,
+    }
 }
 
 /// `OnEnter(AppState::Dialog)`: renders the current line of `PendingDialog`
@@ -320,11 +478,16 @@ fn portrait_color(color: (u8, u8, u8)) -> Color {
 /// module. Panics if entered without a `PendingDialog` inserted — that would
 /// be a caller bug in `screens.rs`, not a runtime condition to recover from.
 #[allow(clippy::needless_pass_by_value)] // Bevy systems require Res<T> by value, not &Res<T>
-pub fn spawn_dialog_screen(mut commands: Commands, pending: Res<PendingDialog>) {
+pub fn spawn_dialog_screen(
+    mut commands: Commands,
+    pending: Res<PendingDialog>,
+    windows: Query<&Window>,
+) {
     let line = pending
         .dialog
         .current_line()
         .expect("AppState::Dialog entered with an already-finished dialog");
+    let layout = dialog_layout(window_half_extent(&windows));
 
     commands.spawn((
         Sprite {
@@ -332,7 +495,7 @@ pub fn spawn_dialog_screen(mut commands: Commands, pending: Res<PendingDialog>) 
             custom_size: Some(DIALOG_PORTRAIT_SIZE),
             ..default()
         },
-        Transform::from_xyz(DIALOG_PORTRAIT_X, 20.0, 0.0),
+        Transform::from_xyz(layout.portrait_x, 20.0, 0.0),
         DialogUi,
         DialogPortrait,
     ));
@@ -343,7 +506,8 @@ pub fn spawn_dialog_screen(mut commands: Commands, pending: Res<PendingDialog>) 
             ..default()
         },
         TextColor(Color::WHITE),
-        Transform::from_xyz(DIALOG_TEXT_X, 90.0, 1.0),
+        Anchor::CenterLeft,
+        Transform::from_xyz(layout.text_x, 90.0, 1.0),
         DialogUi,
         DialogSpeakerText,
     ));
@@ -354,7 +518,9 @@ pub fn spawn_dialog_screen(mut commands: Commands, pending: Res<PendingDialog>) 
             ..default()
         },
         TextColor(Color::WHITE),
-        Transform::from_xyz(DIALOG_TEXT_X, 40.0, 1.0),
+        Anchor::TopLeft,
+        TextBounds::new_horizontal(layout.text_wrap_width),
+        Transform::from_xyz(layout.text_x, 40.0, 1.0),
         DialogUi,
         DialogLineText,
     ));
@@ -368,6 +534,54 @@ pub fn spawn_dialog_screen(mut commands: Commands, pending: Res<PendingDialog>) 
         Transform::from_xyz(0.0, -140.0, 1.0),
         DialogUi,
     ));
+}
+
+/// Keeps the dialog box inside the window if it's resized mid-conversation —
+/// bails out immediately on a frame with no resize, and independently of
+/// `handle_dialog_click` since one reacts to clicks, the other to resizes.
+#[allow(clippy::type_complexity)] // disjoint marker-filtered queries, same idiom as handle_dialog_click
+pub fn reposition_dialog_on_resize(
+    mut resize_events: EventReader<WindowResized>,
+    windows: Query<&Window>,
+    mut portraits: Query<
+        &mut Transform,
+        (
+            With<DialogPortrait>,
+            Without<DialogSpeakerText>,
+            Without<DialogLineText>,
+        ),
+    >,
+    mut speaker_text: Query<
+        &mut Transform,
+        (
+            With<DialogSpeakerText>,
+            Without<DialogPortrait>,
+            Without<DialogLineText>,
+        ),
+    >,
+    mut line_text: Query<
+        (&mut Transform, &mut TextBounds),
+        (
+            With<DialogLineText>,
+            Without<DialogPortrait>,
+            Without<DialogSpeakerText>,
+        ),
+    >,
+) {
+    if resize_events.read().next().is_none() {
+        return;
+    }
+    let layout = dialog_layout(window_half_extent(&windows));
+    if let Ok(mut transform) = portraits.single_mut() {
+        transform.translation.x = layout.portrait_x;
+    }
+    if let Ok(mut transform) = speaker_text.single_mut() {
+        transform.translation.x = layout.text_x;
+    }
+    if let Ok((mut transform, mut bounds)) = line_text.single_mut() {
+        transform.translation.x = layout.text_x;
+        *bounds = TextBounds::new_horizontal(layout.text_wrap_width);
+    }
 }
 
 /// Any left click anywhere advances the dialog — this is a narrative box,
