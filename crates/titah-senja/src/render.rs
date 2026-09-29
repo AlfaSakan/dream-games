@@ -13,7 +13,12 @@ use crate::game::{
     PlacedTower, TowerKind, WavePhase,
 };
 
-pub const TILE_SIZE: f32 = 48.0;
+/// Uniform scale-down factor applied to every visual size constant in this
+/// crate (world and UI), so the game renders smaller without touching any
+/// gameplay-balance values (speed, range-in-tiles, damage, HP, timers).
+pub(crate) const SCALE: f32 = 0.85;
+
+pub const TILE_SIZE: f32 = 48.0 * SCALE;
 
 /// Fallback window half-extent (world units == screen pixels — every camera
 /// in this crate is a bare `Camera2d` with no custom projection) used when
@@ -22,7 +27,7 @@ pub const TILE_SIZE: f32 = 48.0;
 const DEFAULT_WINDOW_HALF_EXTENT: Vec2 = Vec2::new(1280.0 / 2.0, 720.0 / 2.0);
 
 /// Margin, in world units, kept between the HUD text and the window edge.
-const HUD_MARGIN: f32 = 24.0;
+const HUD_MARGIN: f32 = 24.0 * SCALE;
 
 /// Half the primary window's size in world units — the single quantity every
 /// screen-relative layout in this crate (HUD, dialog, level-select,
@@ -55,7 +60,7 @@ const KOMANDAN_BAYANGAN_COLOR: Color = Color::srgb(0.35, 0.02, 0.05);
 /// Placeholder Wira art color: gold, visually distinct from every tower and
 /// enemy color above.
 const WIRA_COLOR: Color = Color::srgb(0.95, 0.85, 0.3);
-const CELL_GAP: f32 = 2.0;
+const CELL_GAP: f32 = 2.0 * SCALE;
 /// Enemies draw above the grid cells but below towers, so a tower standing
 /// on the same cell an enemy is passing through still reads as "in front."
 const ENEMY_Z: f32 = 0.5;
@@ -96,7 +101,7 @@ const TOWER_RANGE_INDICATOR_COLOR: Color = Color::srgba(0.95, 0.85, 0.3, 0.25);
 /// Size of a projectile's placeholder-art quad, in the same solid-`Sprite`
 /// idiom as every other piece of art in this file — deliberately small so it
 /// reads as "a shot in flight," not another tower/enemy.
-const PROJECTILE_SIZE: Vec2 = Vec2::splat(8.0);
+const PROJECTILE_SIZE: Vec2 = Vec2::splat(8.0 * SCALE);
 /// How fast a projectile closes on its target, in world units per second.
 /// ~19 tiles/second at [`TILE_SIZE`], so even the longest tower range (3
 /// cells) is crossed in well under a fifth of a second — fast enough to read
@@ -112,17 +117,17 @@ pub(crate) const PROJECTILE_MAX_LIFETIME_SECS: f32 = 1.0;
 /// visually overlaps the target rather than jittering around it.
 pub(crate) const PROJECTILE_ARRIVAL_EPSILON: f32 = PROJECTILE_SIZE.x / 2.0;
 
-const ENEMY_HP_BAR_SIZE: Vec2 = Vec2::new((TILE_SIZE - CELL_GAP) * 0.7, 5.0);
+const ENEMY_HP_BAR_SIZE: Vec2 = Vec2::new((TILE_SIZE - CELL_GAP) * 0.7, 5.0 * SCALE);
 /// Vertical gap between an enemy's quad and the HP bar floating above it.
-const ENEMY_HP_BAR_GAP: f32 = 4.0;
+const ENEMY_HP_BAR_GAP: f32 = 4.0 * SCALE;
 /// HP bars draw just above enemies so an enemy passing under another one's
 /// bar can't hide it, but still below towers.
 const ENEMY_HP_BAR_Z: f32 = 0.6;
 
-const NYAWA_BAR_SIZE: Vec2 = Vec2::new(220.0, 14.0);
+const NYAWA_BAR_SIZE: Vec2 = Vec2::new(220.0 * SCALE, 14.0 * SCALE);
 /// Vertical gap between the bottom of the HUD's three text lines and the
 /// Nyawa Rakyat bar hanging below them.
-const NYAWA_BAR_TOP_GAP: f32 = 96.0;
+const NYAWA_BAR_TOP_GAP: f32 = 96.0 * SCALE;
 
 /// A bar fill's size for a `0.0..=1.0` proportion, shrinking horizontally
 /// only. Paired with `Anchor::CenterLeft` so the fill drains toward its
