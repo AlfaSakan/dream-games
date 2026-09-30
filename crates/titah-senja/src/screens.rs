@@ -951,7 +951,7 @@ const SELL_BUTTON_COLOR: Color = Color::srgb(0.55, 0.25, 0.2);
 /// spaced and vertically centered as a group — the shared layout both
 /// [`building_button_positions`] (2: Upgrade/Jual) and
 /// [`spawn_build_selection_panel`] (one per `TowerKind`) build on.
-#[allow(clippy::cast_precision_loss)] // button count is tiny (2-3), far below f32's mantissa
+#[allow(clippy::cast_precision_loss)] // button count is tiny (currently 4), far below f32's mantissa
 fn stacked_button_positions(layout: &DialogLayout, count: usize) -> Vec<Vec2> {
     let x = layout.panel_center.x + layout.panel_size.x / 2.0
         - DIALOG_PANEL_PADDING
@@ -1377,7 +1377,7 @@ pub fn handle_wira_info_click(
 /// `text_x` anchor the "Pilih Bangunan" title uses), vertically centered in
 /// the body area below the title rather than hugging it — so a taller panel
 /// doesn't just leave dead space between the row and the bottom border.
-#[allow(clippy::cast_precision_loss)] // button count is tiny (2-3), far below f32's mantissa
+#[allow(clippy::cast_precision_loss)] // button count is tiny (currently 4), far below f32's mantissa
 fn build_option_positions(layout: &DialogLayout, count: usize, button_size: Vec2) -> Vec<Vec2> {
     let panel_bottom = layout.panel_center.y - layout.panel_size.y / 2.0;
     let body_bottom = panel_bottom + DIALOG_PANEL_PADDING;
