@@ -10,7 +10,7 @@ use crate::components::{
 };
 use crate::game::{
     EARLY_WAVE_BONUS_EMAS, EnemyKind, EnemyUnit, GameState, GridPosition, MAX_TOWER_TIER,
-    PROJECTILE_TRAVEL_TICKS_PER_CELL, PlacedTower, TICK_DURATION_SECS, TowerKind, WavePhase,
+    PlacedTower, PoisonStatus, TowerKind, WavePhase,
 };
 
 /// Uniform scale-down factor applied to every visual size constant in this
@@ -102,29 +102,18 @@ const TOWER_RANGE_INDICATOR_COLOR: Color = Color::srgba(0.95, 0.85, 0.3, 0.25);
 /// idiom as every other piece of art in this file — deliberately small so it
 /// reads as "a shot in flight," not another tower/enemy.
 const PROJECTILE_SIZE: Vec2 = Vec2::splat(8.0 * SCALE);
-/// Real-time seconds a ranged shot's `game::PendingHit` takes to travel one
-/// cell of distance, mirroring `game`'s own tick-based delay math exactly
-/// (`Time::<Fixed>` is configured to `TICK_DURATION_SECS` in `main.rs`, so a
-/// tick really is that many real seconds).
-#[allow(clippy::cast_precision_loss)] // small tick counts (single digits), far under f32's 23-bit mantissa
-const PROJECTILE_SECONDS_PER_CELL: f32 =
-    PROJECTILE_TRAVEL_TICKS_PER_CELL as f32 * TICK_DURATION_SECS;
+/// Real-time seconds a ranged shot's [`crate::components::Projectile`]
+/// takes to travel one cell of distance at the base [`PROJECTILE_SPEED`] —
+/// a purely cosmetic tuning knob now that a shot's damage lands exactly
+/// when its projectile visually reaches the target
+/// (`GameState::apply_ranged_hit`, called from `sync::update_projectiles`)
+/// rather than on a fixed tick-count delay. Lower this to make every
+/// ranged tower's shots close on their target faster.
+const PROJECTILE_SECONDS_PER_CELL: f32 = 0.25;
 /// Base speed a projectile closes on its target at, in world units per
 /// second — used as-is by [`TowerKind::MenaraSumpitan`], and scaled per
 /// archetype by [`projectile_speed`] (e.g. [`TowerKind::MenaraPemanah`]
-/// shoots faster). A ranged tower's damage no longer lands the tick it
-/// fires: `game` queues it for `game::PROJECTILE_TRAVEL_TICKS_PER_CELL`
-/// ticks per cell of distance, so the shot has to *visibly travel* for the
-/// hit to read as "the arrow arrived." Derived as
-/// `TILE_SIZE / PROJECTILE_SECONDS_PER_CELL` so a shot at this base speed
-/// crosses each cell in exactly the time `game::resolve_pending_hits` takes
-/// to apply that cell's worth of delay. An archetype whose
-/// [`projectile_speed`] differs from this base value will visually arrive
-/// slightly before or after its damage actually lands — accepted as a minor
-/// cosmetic trade-off for [`TowerKind::MenaraPemanah`], which is tuned to
-/// *feel* fast rather than to stay millisecond-exact with `game`'s hit
-/// timing (see [`GameState::resolve_tower_damage`]'s doc comment for why the
-/// two are independent knobs).
+/// shoots faster). Derived as `TILE_SIZE / PROJECTILE_SECONDS_PER_CELL`.
 pub(crate) const PROJECTILE_SPEED: f32 = TILE_SIZE / PROJECTILE_SECONDS_PER_CELL;
 /// Multiplier on [`PROJECTILE_SPEED`] for [`TowerKind::MenaraPemanah`]'s
 /// shots specifically, so its arrow reads as faster than
@@ -152,10 +141,6 @@ pub(crate) fn projectile_speed(kind: TowerKind) -> f32 {
 /// it — this is a safety net for a target that fully outruns its shot, not
 /// the normal arrival path.
 pub(crate) const PROJECTILE_MAX_LIFETIME_SECS: f32 = PROJECTILE_SECONDS_PER_CELL * 6.0;
-/// How close a projectile must get to its target before it counts as having
-/// arrived, in world units — half its own quad, so it despawns the frame it
-/// visually overlaps the target rather than jittering around it.
-pub(crate) const PROJECTILE_ARRIVAL_EPSILON: f32 = PROJECTILE_SIZE.x / 2.0;
 
 /// How long a melee/Wira impact burst lasts, in seconds. Short: it stands
 /// in for a hit that already landed this tick, so it should read as a
@@ -362,19 +347,22 @@ pub(crate) fn spawn_tower_range_indicator(
     }
 }
 
-/// Spawns one short-lived visual projectile at `origin`, homing toward
+/// Spawns one short-lived projectile at `origin`, homing toward
 /// `target_enemy` (falling back to `last_known_target` once that entity is
-/// gone) — a cosmetic overlay on top of `game::resolve_tower_damage`'s
-/// instant hitscan, not a timing change: the damage it represents already
-/// applied the moment the tick ran, this only gives the player something to
-/// see. `kind` (the archetype that fired it) picks both its color (see
-/// [`tower_color`]) and its speed (see [`projectile_speed`]), fixed for this
-/// shot's whole flight.
+/// gone), carrying `damage`/`poison` so `sync::update_projectiles` can
+/// apply them to `target_id` the moment it actually arrives — see
+/// [`crate::components::Projectile`]. `kind` (the archetype that fired it)
+/// picks both its color (see [`tower_color`]) and its speed (see
+/// [`projectile_speed`]), fixed for this shot's whole flight.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn spawn_projectile(
     commands: &mut Commands,
     origin: Vec3,
     last_known_target: Vec3,
     target_enemy: Option<Entity>,
+    target_id: u32,
+    damage: i32,
+    poison: Option<PoisonStatus>,
     kind: TowerKind,
 ) {
     let mut spawn_translation = origin;
@@ -388,6 +376,9 @@ pub(crate) fn spawn_projectile(
         Transform::from_translation(spawn_translation),
         Projectile {
             target_enemy,
+            target_id,
+            damage,
+            poison,
             last_known_target,
             elapsed: 0.0,
             max_lifetime: PROJECTILE_MAX_LIFETIME_SECS,

@@ -9,10 +9,10 @@ use crate::components::{
 };
 use crate::game::{TowerKind, tower_stats};
 use crate::render::{
-    MELEE_IMPACT_MAX_SCALE, MELEE_IMPACT_SIZE, PROJECTILE_ARRIVAL_EPSILON, bar_fill_size,
-    cell_to_world, enemy_world_position, gate_color, hud_layout, hud_text, nyawa_bar_layout,
-    nyawa_ratio, spawn_enemy_sprite, spawn_melee_impact, spawn_projectile,
-    spawn_tower_range_indicator, spawn_tower_sprite, update_enemy_hp_bar_fill, window_half_extent,
+    MELEE_IMPACT_MAX_SCALE, MELEE_IMPACT_SIZE, bar_fill_size, cell_to_world, enemy_world_position,
+    gate_color, hud_layout, hud_text, nyawa_bar_layout, nyawa_ratio, spawn_enemy_sprite,
+    spawn_melee_impact, spawn_projectile, spawn_tower_range_indicator, spawn_tower_sprite,
+    update_enemy_hp_bar_fill, window_half_extent,
 };
 
 /// Keeps the Emas/Nyawa Rakyat HUD text in sync with `GameState`.
@@ -257,22 +257,22 @@ pub fn sync_tower_range_indicator(
     }
 }
 
-/// Spawns one visual projectile per ranged tower/enemy pair that tower just
-/// fired at, plus a non-moving impact burst per enemy a melee tower or Wira
-/// just hit. All three read back state `advance_game_tick` already
-/// populated this tick — `tower_attack_targets` and
-/// `melee_attack_targets` (`game::GameState::resolve_tower_damage`) and
-/// `wira_attack_targets` (`game::GameState::resolve_wira_attack`) — rather
-/// than re-deriving a range check here, since towers are single-target
-/// (nearest enemy only) and Wira has a cooldown: either re-derived check
-/// could show a projectile for a hit that didn't actually happen. Purely
-/// cosmetic: it never touches `Level`. Note the *ranged* damage these
-/// projectiles depict is itself delayed inside `GameState` (see
-/// `game::PendingHit`), so the shot and its damage roughly coincide — but
-/// that timing lives in `game`, not here. Doesn't follow the despawn-everything-and-respawn idiom other
-/// sync systems here use — each projectile is an independent, short-lived
-/// visual `update_projectiles` retires on its own, not a persistent set
-/// rebuilt from `Level`.
+/// Spawns one projectile per ranged tower/enemy pair that tower just fired
+/// at, plus a non-moving impact burst per enemy a melee tower or Wira just
+/// hit. All three read back state `advance_game_tick` already populated
+/// this tick — `tower_attack_targets` and `melee_attack_targets`
+/// (`game::GameState::resolve_tower_damage`) and `wira_attack_targets`
+/// (`game::GameState::resolve_wira_attack`) — rather than re-deriving a
+/// range check here, since towers are single-target (nearest enemy only)
+/// and Wira has a cooldown: either re-derived check could show a
+/// projectile for a hit that didn't actually happen. Each spawned
+/// [`Projectile`] carries its `TowerAttackTarget`'s damage/poison payload,
+/// which `update_projectiles` applies once it actually reaches the target
+/// — so unlike the melee/Wira bursts, this system does touch `Level`
+/// indirectly, through that later hand-off. Doesn't follow the
+/// despawn-everything-and-respawn idiom other sync systems here use — each
+/// projectile is an independent, short-lived visual `update_projectiles`
+/// retires on its own, not a persistent set rebuilt from `Level`.
 #[allow(clippy::needless_pass_by_value)] // Bevy systems require Res<T> by value, not &Res<T>
 pub fn spawn_attack_projectiles(
     mut commands: Commands,
@@ -292,15 +292,24 @@ pub fn spawn_attack_projectiles(
             .map(|(entity, _, transform)| (entity, transform.translation))
     };
 
-    for &(tower_cell, enemy_id) in &state.tower_attack_targets {
-        let Some(tower) = state.tower_at(tower_cell) else {
+    for target in &state.tower_attack_targets {
+        let Some(tower) = state.tower_at(target.origin) else {
             continue;
         };
-        let Some((target, position)) = live_enemy(enemy_id) else {
+        let Some((entity, position)) = live_enemy(target.target_id) else {
             continue;
         };
-        let origin = cell_to_world(tower_cell, state.grid_width, state.grid_height);
-        spawn_projectile(&mut commands, origin, position, Some(target), tower.kind);
+        let origin = cell_to_world(target.origin, state.grid_width, state.grid_height);
+        spawn_projectile(
+            &mut commands,
+            origin,
+            position,
+            Some(entity),
+            target.target_id,
+            target.damage,
+            target.poison,
+            tower.kind,
+        );
     }
 
     // Melee hits (Menara Tombak, Wira) landed instantly and have no travel
@@ -322,20 +331,32 @@ pub fn spawn_attack_projectiles(
 
 /// Steers every in-flight projectile toward its target's *live* position at
 /// its own `Projectile::speed` (fixed per shot at spawn time by the firing
-/// tower's archetype) and despawns it on arrival — pure visual animation,
-/// decoupled from the `FixedUpdate` tick rate that spawned it
-/// (`spawn_attack_projectiles`), so projectiles glide smoothly at whatever
-/// frame rate the window renders at. Re-reading the target's `Transform`
-/// every frame (rather than lerping toward where it stood when the shot was
-/// fired) is what makes a shot visibly curve after an enemy that keeps
-/// walking; once the target is gone the shot finishes its arc toward where
-/// it last saw it.
+/// tower's archetype), decoupled from the `FixedUpdate` tick rate that
+/// spawned it (`spawn_attack_projectiles`) so projectiles glide smoothly at
+/// whatever frame rate the window renders at. Re-reading the target's
+/// `Transform` every frame (rather than lerping toward where it stood when
+/// the shot was fired) is what makes a shot visibly curve after an enemy
+/// that keeps walking; once the target is gone the shot finishes its arc
+/// toward where it last saw it.
+///
+/// On arrival (or on hitting `max_lifetime`, the safety net for a target
+/// that fully outruns its shot), snaps the projectile exactly onto the
+/// target's position and applies its damage/poison payload via
+/// [`GameState::apply_ranged_hit`] in that same frame, *before* despawning
+/// — this is the *only* place a ranged tower's damage actually lands, so it
+/// happens exactly when the player sees the shot visually connect. Snapping
+/// onto the target rather than just stopping short matters here: a frame's
+/// `step` can easily exceed the remaining `distance` (routinely does, at
+/// this crate's projectile speeds), so checking "close enough to arrive"
+/// without also moving the rest of the way there would apply the hit up to
+/// one frame's travel *before* the shot visually reaches the enemy.
 ///
 /// `Without<Projectile>` on the target lookup is what lets Bevy prove the
 /// two `Transform` accesses (one mutable, one shared) are disjoint.
 #[allow(clippy::needless_pass_by_value)] // Bevy systems require Res<T> by value, not &Res<T>
 pub fn update_projectiles(
     mut commands: Commands,
+    mut level: ResMut<Level>,
     time: Res<Time>,
     mut projectiles: Query<(Entity, &mut Projectile, &mut Transform)>,
     enemies: Query<&Transform, (With<EnemyId>, Without<Projectile>)>,
@@ -356,9 +377,11 @@ pub fn update_projectiles(
         let to_target =
             projectile.last_known_target.with_z(transform.translation.z) - transform.translation;
         let distance = to_target.length();
-        if distance <= step.max(PROJECTILE_ARRIVAL_EPSILON)
-            || projectile.elapsed >= projectile.max_lifetime
-        {
+        if distance <= step || projectile.elapsed >= projectile.max_lifetime {
+            transform.translation = projectile.last_known_target.with_z(transform.translation.z);
+            level
+                .state
+                .apply_ranged_hit(projectile.target_id, projectile.damage, projectile.poison);
             commands.entity(entity).despawn();
             continue;
         }

@@ -1,6 +1,6 @@
 use bevy::prelude::*;
 
-use crate::game::{GameState, GridPosition, TowerKind};
+use crate::game::{GameState, GridPosition, PoisonStatus, TowerKind};
 use crate::progress::SaveData;
 
 /// Which screen is active. Drives what's spawned/despawned and which
@@ -285,20 +285,34 @@ pub struct HoveredBuildOption(pub Option<TowerKind>);
 #[derive(Component)]
 pub struct TowerRangeIndicator;
 
-/// A short-lived cosmetic projectile homing toward the enemy it was fired
-/// at, spawned by `sync::spawn_attack_projectiles` once per (tower, enemy)
-/// pair already in range that tick — purely visual, since
-/// `GameState::resolve_tower_damage` already applied the damage instantly;
-/// this never touches `Level`. `sync::update_projectiles` steers it toward
-/// the target's *live* position every frame rather than a position snapped
-/// at spawn, so a projectile visibly follows an enemy that keeps walking
-/// while it's in flight.
+/// A short-lived projectile homing toward the enemy it was fired at,
+/// spawned by `sync::spawn_attack_projectiles` once per ranged tower shot
+/// that tick. Unlike a melee/Wira [`MeleeImpact`], this is *not* purely
+/// cosmetic: it carries the shot's damage/poison payload, and
+/// `sync::update_projectiles` calls back into `Level` to apply it
+/// (`GameState::apply_ranged_hit`) the moment the projectile actually
+/// reaches the target — so the hit lands in step with what the player
+/// sees rather than on a tick-count guess. Steers toward the target's
+/// *live* position every frame rather than a position snapped at spawn, so
+/// a projectile visibly follows an enemy that keeps walking while it's in
+/// flight.
 #[derive(Component)]
 pub struct Projectile {
     /// The enemy this projectile chases, or `None` once it was never
     /// resolvable. Despawned enemies (killed, or through the gate) make the
     /// lookup miss, at which point `last_known_target` takes over.
     pub target_enemy: Option<Entity>,
+    /// [`crate::game::EnemyUnit::id`] of the enemy this shot damages on
+    /// arrival, independent of whether `target_enemy`'s Bevy `Entity` is
+    /// still alive — `GameState::apply_ranged_hit` looks the target up by
+    /// this id and is a no-op if it's already gone.
+    pub target_id: u32,
+    /// This shot's damage, applied via `GameState::apply_ranged_hit` on
+    /// arrival.
+    pub damage: i32,
+    /// This shot's poison payload, if any, applied alongside `damage` on
+    /// arrival.
+    pub poison: Option<PoisonStatus>,
     /// Where `target_enemy` was the last frame it still existed — the
     /// position the projectile finishes its arc toward once the enemy is
     /// gone, so a kill doesn't leave the shot hanging in mid-air.
@@ -307,7 +321,8 @@ pub struct Projectile {
     pub elapsed: f32,
     /// Hard despawn deadline. Arrival normally retires a projectile long
     /// before this; it only catches the pathological case of a target that
-    /// somehow never converges.
+    /// somehow never converges — the damage/poison payload still applies
+    /// when this fires, same as a normal arrival.
     pub max_lifetime: f32,
     /// World units per second this shot travels, fixed at spawn time from
     /// the firing tower's kind (`render::projectile_speed`) — lets
