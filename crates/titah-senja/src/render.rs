@@ -52,6 +52,10 @@ const PERAMPOK_COLOR: Color = Color::srgb(0.7, 0.15, 0.6);
 const PEMANAH_ENEMY_COLOR: Color = Color::srgb(0.9, 0.75, 0.2);
 const PRAJURIT_RIVAL_COLOR: Color = Color::srgb(0.6, 0.6, 0.65);
 const KOMANDAN_BAYANGAN_COLOR: Color = Color::srgb(0.35, 0.02, 0.05);
+/// Placeholder Pengintai Bayangan art color: a pale, washed-out cyan-green
+/// that reads as "fast/ephemeral" and stays distinct from every other enemy
+/// color above.
+const PENGINTAI_COLOR: Color = Color::srgb(0.6, 0.95, 0.85);
 /// Placeholder Wira art color: gold, visually distinct from every tower and
 /// enemy color above.
 const WIRA_COLOR: Color = Color::srgb(0.95, 0.85, 0.3);
@@ -228,6 +232,7 @@ fn enemy_color(kind: EnemyKind) -> Color {
         EnemyKind::PemanahBayangan => PEMANAH_ENEMY_COLOR,
         EnemyKind::PrajuritRival => PRAJURIT_RIVAL_COLOR,
         EnemyKind::KomandanBayangan => KOMANDAN_BAYANGAN_COLOR,
+        EnemyKind::PengintaiBayangan => PENGINTAI_COLOR,
     }
 }
 
