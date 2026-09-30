@@ -55,6 +55,7 @@ impl LevelDefinition {
             },
             wira_attack_targets: Vec::new(),
             tower_attack_targets: Vec::new(),
+            melee_attack_targets: Vec::new(),
             waves: self.waves.clone(),
             wave_index: 0,
             wave_timer,

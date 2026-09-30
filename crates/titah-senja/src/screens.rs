@@ -25,23 +25,23 @@ use crate::game::{
 };
 use crate::levels::{BABAK_I_LEVEL_COUNT, babak_1_levels};
 use crate::progress;
-use crate::render::{tower_kind_label, window_half_extent};
+use crate::render::{SCALE, tower_kind_label, window_half_extent};
 
 /// Baseline size for every clickable region on the level-select and
 /// victory/defeat screens, before `responsive_button_layout` scales it down
 /// to fit a smaller window.
-const BUTTON_SIZE: Vec2 = Vec2::new(320.0, 80.0);
-const BUTTON_GAP: f32 = 24.0;
+const BUTTON_SIZE: Vec2 = Vec2::new(320.0 * SCALE, 80.0 * SCALE);
+const BUTTON_GAP: f32 = 24.0 * SCALE;
 /// Margin kept between the button stack and the window's edges.
-const BUTTON_MARGIN: f32 = 32.0;
+const BUTTON_MARGIN: f32 = 32.0 * SCALE;
 /// Buttons/labels never shrink below this fraction of `BUTTON_SIZE`/their
 /// baseline font size, so they stay legible on a tiny window.
 const MIN_BUTTON_SCALE: f32 = 0.5;
 /// Baseline label font size for a level-select card / end-screen button —
 /// scales by the same factor as the button size.
-const BUTTON_FONT_SIZE: f32 = 24.0;
+const BUTTON_FONT_SIZE: f32 = 24.0 * SCALE;
 /// Baseline font size for the victory/defeat screen's title.
-const END_TITLE_FONT_SIZE: f32 = 48.0;
+const END_TITLE_FONT_SIZE: f32 = 48.0 * SCALE;
 
 /// Scale factor + resulting size/gap for a vertical stack of `stack_len`
 /// buttons at the given window half-extent, so the whole stack fits inside
@@ -443,38 +443,38 @@ pub fn despawn_end_screen(mut commands: Commands, query: Query<Entity, With<EndS
     }
 }
 
-const DIALOG_PORTRAIT_SIZE: Vec2 = Vec2::new(160.0, 160.0);
+const DIALOG_PORTRAIT_SIZE: Vec2 = Vec2::new(160.0 * SCALE, 160.0 * SCALE);
 /// Margin kept between the dialog panel and the window's left/right/bottom
 /// edges — the panel spans the full window width minus this margin on each
 /// side, and sits this far above the bottom edge.
-const DIALOG_MARGIN: f32 = 32.0;
+const DIALOG_MARGIN: f32 = 32.0 * SCALE;
 /// Fixed height of the bottom dialog panel, tall enough to frame the
 /// nameplate plus a couple of wrapped body-text lines and the prompt.
-const DIALOG_PANEL_HEIGHT: f32 = 200.0;
+const DIALOG_PANEL_HEIGHT: f32 = 200.0 * SCALE;
 /// Fixed height of the build-selection panel specifically — taller than
 /// [`DIALOG_PANEL_HEIGHT`] to give its horizontal row of archetype buttons
 /// room to breathe below the "Pilih Bangunan" title.
-const BUILD_SELECTION_PANEL_HEIGHT: f32 = 260.0;
+const BUILD_SELECTION_PANEL_HEIGHT: f32 = 260.0 * SCALE;
 /// Space kept between the panel's border and the name/body/prompt text it
 /// encloses.
-const DIALOG_PANEL_PADDING: f32 = 24.0;
+const DIALOG_PANEL_PADDING: f32 = 24.0 * SCALE;
 /// Border thickness, in world units, for both the dialog panel and the
 /// speaker nameplate — the visible border is the gap between each pair's
 /// larger (border-colored) and smaller (fill-colored) `Sprite`.
-const DIALOG_BORDER_WIDTH: f32 = 3.0;
+const DIALOG_BORDER_WIDTH: f32 = 3.0 * SCALE;
 const DIALOG_PANEL_FILL_COLOR: Color = Color::srgb(0.1, 0.1, 0.15);
 const DIALOG_PANEL_BORDER_COLOR: Color = Color::srgb(0.5, 0.5, 0.6);
 const DIALOG_NAMEPLATE_FILL_COLOR: Color = Color::srgb(0.18, 0.18, 0.26);
 const DIALOG_NAMEPLATE_BORDER_COLOR: Color = Color::srgb(0.6, 0.6, 0.72);
-const DIALOG_NAMEPLATE_HEIGHT: f32 = 34.0;
+const DIALOG_NAMEPLATE_HEIGHT: f32 = 34.0 * SCALE;
 /// Rough per-character width used to size the nameplate to the speaker's
 /// name, since no text-measurement API is available outside `bevy_text`'s
 /// internals — consistent with this crate's existing placeholder-art idiom.
-const DIALOG_NAMEPLATE_CHAR_WIDTH: f32 = 13.0;
-const DIALOG_NAMEPLATE_H_PADDING: f32 = 24.0;
-const DIALOG_NAMEPLATE_MIN_WIDTH: f32 = 90.0;
+const DIALOG_NAMEPLATE_CHAR_WIDTH: f32 = 13.0 * SCALE;
+const DIALOG_NAMEPLATE_H_PADDING: f32 = 24.0 * SCALE;
+const DIALOG_NAMEPLATE_MIN_WIDTH: f32 = 90.0 * SCALE;
 /// Gap between the nameplate's bottom edge and the body text below it.
-const DIALOG_BODY_TEXT_GAP: f32 = 16.0;
+const DIALOG_BODY_TEXT_GAP: f32 = 16.0 * SCALE;
 
 /// Z stack for the three `Playing`-state bottom panels (build-selection,
 /// building info, Wira info), which render alongside the live grid rather
@@ -643,7 +643,7 @@ pub fn spawn_dialog_screen(
     commands.spawn((
         Text2d::new(line.speaker),
         TextFont {
-            font_size: 22.0,
+            font_size: 22.0 * SCALE,
             ..default()
         },
         TextColor(Color::WHITE),
@@ -655,7 +655,7 @@ pub fn spawn_dialog_screen(
     commands.spawn((
         Text2d::new(line.text),
         TextFont {
-            font_size: 20.0,
+            font_size: 20.0 * SCALE,
             ..default()
         },
         TextColor(Color::WHITE),
@@ -668,7 +668,7 @@ pub fn spawn_dialog_screen(
     commands.spawn((
         Text2d::new("(klik untuk lanjut)"),
         TextFont {
-            font_size: 16.0,
+            font_size: 16.0 * SCALE,
             ..default()
         },
         TextColor(Color::srgb(0.7, 0.7, 0.7)),
@@ -902,9 +902,9 @@ pub fn despawn_dialog_screen(mut commands: Commands, query: Query<Entity, With<D
 /// info panel's Pindahkan button). Smaller than `BUTTON_SIZE` because two of
 /// them stack inside the panel's fixed `DIALOG_PANEL_HEIGHT` rather than
 /// owning a whole screen.
-const BUILDING_BUTTON_SIZE: Vec2 = Vec2::new(200.0, 52.0);
-const BUILDING_BUTTON_GAP: f32 = 12.0;
-const BUILDING_BUTTON_FONT_SIZE: f32 = 20.0;
+const BUILDING_BUTTON_SIZE: Vec2 = Vec2::new(200.0 * SCALE, 52.0 * SCALE);
+const BUILDING_BUTTON_GAP: f32 = 12.0 * SCALE;
+const BUILDING_BUTTON_FONT_SIZE: f32 = 20.0 * SCALE;
 /// Floor size for the build-selection panel's three archetype buttons —
 /// wider/taller than `BUILDING_BUTTON_SIZE` so the two-line label
 /// (`build_option_label`) fits without overflowing into the next button.
@@ -912,7 +912,7 @@ const BUILDING_BUTTON_FONT_SIZE: f32 = 20.0;
 /// (e.g. Menara Sumpitan's extra poison line), and
 /// `spawn_build_selection_panel` applies the resulting max size to all
 /// three buttons uniformly so the row stays visually even.
-const BUILD_OPTION_BUTTON_SIZE: Vec2 = Vec2::new(280.0, 88.0);
+const BUILD_OPTION_BUTTON_SIZE: Vec2 = Vec2::new(280.0 * SCALE, 88.0 * SCALE);
 /// Rough per-character width for `BUILDING_BUTTON_FONT_SIZE`-sized text,
 /// used by [`build_option_button_size`] — same placeholder-art idiom as
 /// `DIALOG_NAMEPLATE_CHAR_WIDTH`, since no text-measurement API is
@@ -922,22 +922,22 @@ const BUILD_OPTION_BUTTON_SIZE: Vec2 = Vec2::new(280.0, 88.0);
 /// underestimating here lets a long line silently wrap into an unbudgeted
 /// extra line and overflow the box's bottom edge instead of just leaving
 /// unused side margin.
-const BUILD_OPTION_CHAR_WIDTH: f32 = 12.5;
+const BUILD_OPTION_CHAR_WIDTH: f32 = 12.5 * SCALE;
 /// Total horizontal padding `build_option_button_size` adds around a
 /// label's longest line, and `spawn_build_option_button` splits evenly
 /// between the `TextBounds` inset and the left inset of the top-left
 /// anchored label text.
-const BUILD_OPTION_H_PADDING: f32 = 16.0;
+const BUILD_OPTION_H_PADDING: f32 = 16.0 * SCALE;
 /// Rough per-line height for `BUILDING_BUTTON_FONT_SIZE`-sized text, used by
 /// [`build_option_button_size`] to grow a button past
 /// `BUILD_OPTION_BUTTON_SIZE`'s height for labels with more than two lines.
-const BUILD_OPTION_LINE_HEIGHT: f32 = 26.0;
+const BUILD_OPTION_LINE_HEIGHT: f32 = 26.0 * SCALE;
 /// Total vertical padding `build_option_button_size` adds around a label's
 /// text block (tuned to reproduce `BUILD_OPTION_BUTTON_SIZE`'s existing
 /// 88px height for today's two-line labels), and `spawn_build_option_button`
 /// splits evenly into the top inset of the top-left anchored label text and
 /// the breathing room left below it.
-const BUILD_OPTION_V_PADDING: f32 = 36.0;
+const BUILD_OPTION_V_PADDING: f32 = 36.0 * SCALE;
 const BUILDING_UPGRADE_COLOR: Color = Color::srgb(0.25, 0.5, 0.3);
 /// Upgrade button color once the tower is at `MAX_TOWER_TIER` or the player
 /// can't afford the next tier — the button is still drawn (so the panel's
@@ -1056,6 +1056,7 @@ fn spawn_building_button(
 fn spawn_building_info_panel(
     commands: &mut Commands,
     tower: &PlacedTower,
+    emas: u32,
     windows: &Query<&Window>,
 ) {
     let layout = dialog_layout(window_half_extent(windows));
@@ -1088,7 +1089,7 @@ fn spawn_building_info_panel(
     commands.spawn((
         Text2d::new(tower_kind_label(tower.kind)),
         TextFont {
-            font_size: 24.0,
+            font_size: 24.0 * SCALE,
             ..default()
         },
         TextColor(Color::WHITE),
@@ -1100,7 +1101,7 @@ fn spawn_building_info_panel(
     commands.spawn((
         Text2d::new(building_info_text(tower)),
         TextFont {
-            font_size: 20.0,
+            font_size: 20.0 * SCALE,
             ..default()
         },
         TextColor(Color::WHITE),
@@ -1111,7 +1112,7 @@ fn spawn_building_info_panel(
         PlayingUi,
     ));
 
-    let upgradable = tower.kind.upgrade_cost(tower.tier).is_some();
+    let upgradable = tower.kind.upgrade_cost(tower.tier).is_some_and(|cost| emas >= cost);
     let upgrade_color = if upgradable {
         BUILDING_UPGRADE_COLOR
     } else {
@@ -1162,7 +1163,7 @@ pub fn sync_building_info_panel(
     let Some(tower) = level.state.tower_at(cell) else {
         return;
     };
-    spawn_building_info_panel(&mut commands, tower, &windows);
+    spawn_building_info_panel(&mut commands, tower, level.state.emas, &windows);
 }
 
 /// Routes a click while the building info panel is open: Naikkan Tingkat
@@ -1282,7 +1283,7 @@ fn spawn_wira_info_panel(commands: &mut Commands, wira: &WiraState, windows: &Qu
     commands.spawn((
         Text2d::new("Wira"),
         TextFont {
-            font_size: 24.0,
+            font_size: 24.0 * SCALE,
             ..default()
         },
         TextColor(Color::WHITE),
@@ -1294,7 +1295,7 @@ fn spawn_wira_info_panel(commands: &mut Commands, wira: &WiraState, windows: &Qu
     commands.spawn((
         Text2d::new(wira_info_text(wira)),
         TextFont {
-            font_size: 20.0,
+            font_size: 20.0 * SCALE,
             ..default()
         },
         TextColor(Color::WHITE),
@@ -1506,7 +1507,7 @@ fn spawn_build_selection_panel(
     commands.spawn((
         Text2d::new("Pilih Bangunan"),
         TextFont {
-            font_size: 24.0,
+            font_size: 24.0 * SCALE,
             ..default()
         },
         TextColor(Color::WHITE),

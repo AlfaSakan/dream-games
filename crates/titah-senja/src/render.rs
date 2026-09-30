@@ -4,16 +4,21 @@ use bevy::sprite::Anchor;
 use bevy::text::TextBounds;
 
 use crate::components::{
-    EnemyHpBar, EnemyId, EnemySprite, GateTile, GridTile, Level, NyawaRakyatBar,
-    NyawaRakyatBarFill, PlayingUi, Projectile, ProjectileSprite, ResourceHud, TowerRangeIndicator,
-    TowerSprite, WiraSprite,
+    EnemyHpBar, EnemyHpBarFill, EnemyId, EnemyRenderPos, EnemySprite, GateTile, GridTile, Level,
+    MeleeImpact, NyawaRakyatBar, NyawaRakyatBarFill, PlayingUi, Projectile, ProjectileSprite,
+    ResourceHud, TowerRangeIndicator, TowerSprite, WiraSprite,
 };
 use crate::game::{
     EARLY_WAVE_BONUS_EMAS, EnemyKind, EnemyUnit, GameState, GridPosition, MAX_TOWER_TIER,
-    PlacedTower, TowerKind, WavePhase,
+    PlacedTower, PoisonStatus, TowerKind, WavePhase,
 };
 
-pub const TILE_SIZE: f32 = 48.0;
+/// Uniform scale-down factor applied to every visual size constant in this
+/// crate (world and UI), so the game renders smaller without touching any
+/// gameplay-balance values (speed, range-in-tiles, damage, HP, timers).
+pub(crate) const SCALE: f32 = 0.85;
+
+pub const TILE_SIZE: f32 = 48.0 * SCALE;
 
 /// Fallback window half-extent (world units == screen pixels — every camera
 /// in this crate is a bare `Camera2d` with no custom projection) used when
@@ -22,7 +27,7 @@ pub const TILE_SIZE: f32 = 48.0;
 const DEFAULT_WINDOW_HALF_EXTENT: Vec2 = Vec2::new(1280.0 / 2.0, 720.0 / 2.0);
 
 /// Margin, in world units, kept between the HUD text and the window edge.
-const HUD_MARGIN: f32 = 24.0;
+const HUD_MARGIN: f32 = 24.0 * SCALE;
 
 /// Half the primary window's size in world units — the single quantity every
 /// screen-relative layout in this crate (HUD, dialog, level-select,
@@ -56,7 +61,7 @@ const KOMANDAN_BAYANGAN_COLOR: Color = Color::srgb(0.35, 0.02, 0.05);
 /// Placeholder Wira art color: gold, visually distinct from every tower and
 /// enemy color above.
 const WIRA_COLOR: Color = Color::srgb(0.95, 0.85, 0.3);
-const CELL_GAP: f32 = 2.0;
+const CELL_GAP: f32 = 2.0 * SCALE;
 /// Enemies draw above the grid cells but below towers, so a tower standing
 /// on the same cell an enemy is passing through still reads as "in front."
 const ENEMY_Z: f32 = 0.5;
@@ -97,33 +102,82 @@ const TOWER_RANGE_INDICATOR_COLOR: Color = Color::srgba(0.95, 0.85, 0.3, 0.25);
 /// Size of a projectile's placeholder-art quad, in the same solid-`Sprite`
 /// idiom as every other piece of art in this file — deliberately small so it
 /// reads as "a shot in flight," not another tower/enemy.
-const PROJECTILE_SIZE: Vec2 = Vec2::splat(8.0);
-/// How fast a projectile closes on its target, in world units per second.
-/// ~19 tiles/second at [`TILE_SIZE`], so even the longest tower range (3
-/// cells) is crossed in well under a fifth of a second — fast enough to read
-/// as "instant-ish" (the damage it represents already landed the moment the
-/// tick ran) while the curve toward a moving enemy is still visible at 60 FPS.
-pub(crate) const PROJECTILE_SPEED: f32 = 900.0;
-/// Hard upper bound on a projectile's lifetime, in seconds. Arrival retires
-/// a projectile long before this; this only exists so one whose target keeps
-/// outrunning it can never accumulate on screen forever.
-pub(crate) const PROJECTILE_MAX_LIFETIME_SECS: f32 = 1.0;
-/// How close a projectile must get to its target before it counts as having
-/// arrived, in world units — half its own quad, so it despawns the frame it
-/// visually overlaps the target rather than jittering around it.
-pub(crate) const PROJECTILE_ARRIVAL_EPSILON: f32 = PROJECTILE_SIZE.x / 2.0;
+const PROJECTILE_SIZE: Vec2 = Vec2::splat(8.0 * SCALE);
+/// Real-time seconds a ranged shot's [`crate::components::Projectile`]
+/// takes to travel one cell of distance at the base [`PROJECTILE_SPEED`] —
+/// a purely cosmetic tuning knob now that a shot's damage lands exactly
+/// when its projectile visually reaches the target
+/// (`GameState::apply_ranged_hit`, called from `sync::update_projectiles`)
+/// rather than on a fixed tick-count delay. Lower this to make every
+/// ranged tower's shots close on their target faster.
+const PROJECTILE_SECONDS_PER_CELL: f32 = 0.25;
+/// Base speed a projectile closes on its target at, in world units per
+/// second — used as-is by [`TowerKind::MenaraSumpitan`], and scaled per
+/// archetype by [`projectile_speed`] (e.g. [`TowerKind::MenaraPemanah`]
+/// shoots faster). Derived as `TILE_SIZE / PROJECTILE_SECONDS_PER_CELL`.
+pub(crate) const PROJECTILE_SPEED: f32 = TILE_SIZE / PROJECTILE_SECONDS_PER_CELL;
+/// Multiplier on [`PROJECTILE_SPEED`] for [`TowerKind::MenaraPemanah`]'s
+/// shots specifically, so its arrow reads as faster than
+/// [`TowerKind::MenaraSumpitan`]'s dart. Placeholder economy value (see
+/// `game::TowerKind::place_cost`).
+const MENARA_PEMANAH_PROJECTILE_SPEED_MULTIPLIER: f32 = 1.5;
+/// How fast a shot fired by a tower of `kind` closes on its target, in world
+/// units per second. Stored on the spawned [`Projectile`] itself
+/// (`spawn_projectile`) so `sync::update_projectiles` can move each
+/// in-flight shot at its own speed rather than one shared global rate.
+#[must_use]
+pub(crate) fn projectile_speed(kind: TowerKind) -> f32 {
+    match kind {
+        TowerKind::MenaraPemanah => PROJECTILE_SPEED * MENARA_PEMANAH_PROJECTILE_SPEED_MULTIPLIER,
+        // `MenaraTombak` never spawns a `Projectile` (melee hits are
+        // instant), so this arm is unreachable in practice — included only
+        // so the match stays exhaustive if that ever changes.
+        TowerKind::MenaraSumpitan | TowerKind::MenaraTombak | TowerKind::MenaraLantaka => {
+            PROJECTILE_SPEED
+        }
+    }
+}
+/// Hard upper bound on a projectile's lifetime, in seconds. Comfortably
+/// longer than the worst-case travel time (longest tower range ×
+/// `PROJECTILE_SECONDS_PER_CELL`, at the base [`PROJECTILE_SPEED`]) so a
+/// max-range shot always visually arrives before this timeout would retire
+/// it — this is a safety net for a target that fully outruns its shot, not
+/// the normal arrival path.
+pub(crate) const PROJECTILE_MAX_LIFETIME_SECS: f32 = PROJECTILE_SECONDS_PER_CELL * 6.0;
 
-const ENEMY_HP_BAR_SIZE: Vec2 = Vec2::new((TILE_SIZE - CELL_GAP) * 0.7, 5.0);
+/// How long a melee/Wira impact burst lasts, in seconds. Short: it stands
+/// in for a hit that already landed this tick, so it should read as a
+/// flash, not as something in flight.
+pub(crate) const MELEE_IMPACT_MAX_LIFETIME_SECS: f32 = 0.2;
+/// The burst's starting quad size, grown toward roughly a full tile over
+/// its lifetime by `sync::update_melee_impacts`.
+const MELEE_IMPACT_BASE_SIZE: f32 = TILE_SIZE * 0.3;
+/// How much bigger the burst gets by the end of its lifetime, as a
+/// multiple of [`MELEE_IMPACT_BASE_SIZE`].
+pub(crate) const MELEE_IMPACT_MAX_SCALE: f32 = 2.2;
+/// The burst's quad size at `elapsed == 0`, so `sync::update_melee_impacts`
+/// can scale from the same baseline this spawns with.
+pub(crate) const MELEE_IMPACT_SIZE: Vec2 = Vec2::splat(MELEE_IMPACT_BASE_SIZE);
+/// Near-white hot flash: deliberately distinct from [`WIRA_COLOR`] (warm
+/// yellow) and [`TOMBAK_COLOR`] (orange-red), the two units that produce
+/// these bursts, so the impact doesn't read as another copy of the
+/// attacker's sprite.
+const MELEE_IMPACT_COLOR: Color = Color::srgba(1.0, 0.97, 0.9, 0.9);
+/// Impact bursts draw above projectiles, so a burst on an enemy that's also
+/// being shot at is never hidden behind an arrow crossing the same cell.
+const MELEE_IMPACT_Z: f32 = PROJECTILE_Z + 0.1;
+
+const ENEMY_HP_BAR_SIZE: Vec2 = Vec2::new((TILE_SIZE - CELL_GAP) * 0.7, 5.0 * SCALE);
 /// Vertical gap between an enemy's quad and the HP bar floating above it.
-const ENEMY_HP_BAR_GAP: f32 = 4.0;
+const ENEMY_HP_BAR_GAP: f32 = 4.0 * SCALE;
 /// HP bars draw just above enemies so an enemy passing under another one's
 /// bar can't hide it, but still below towers.
 const ENEMY_HP_BAR_Z: f32 = 0.6;
 
-const NYAWA_BAR_SIZE: Vec2 = Vec2::new(220.0, 14.0);
+const NYAWA_BAR_SIZE: Vec2 = Vec2::new(220.0 * SCALE, 14.0 * SCALE);
 /// Vertical gap between the bottom of the HUD's three text lines and the
 /// Nyawa Rakyat bar hanging below them.
-const NYAWA_BAR_TOP_GAP: f32 = 96.0;
+const NYAWA_BAR_TOP_GAP: f32 = 96.0 * SCALE;
 
 /// A bar fill's size for a `0.0..=1.0` proportion, shrinking horizontally
 /// only. Paired with `Anchor::CenterLeft` so the fill drains toward its
@@ -218,12 +272,6 @@ pub(crate) fn tower_color(kind: TowerKind) -> Color {
     }
 }
 
-/// `pub(crate)` so `sync::spawn_attack_projectiles` can color Wira's attack
-/// projectiles with the same color his sprite uses, mirroring `tower_color`.
-pub(crate) fn wira_color() -> Color {
-    WIRA_COLOR
-}
-
 fn enemy_color(kind: EnemyKind) -> Color {
     match kind {
         EnemyKind::PerampokBayangan => PERAMPOK_COLOR,
@@ -303,36 +351,67 @@ pub(crate) fn spawn_tower_range_indicator(
     }
 }
 
-/// Spawns one short-lived visual projectile at `origin`, homing toward
+/// Spawns one short-lived projectile at `origin`, homing toward
 /// `target_enemy` (falling back to `last_known_target` once that entity is
-/// gone) — a cosmetic overlay on top of `game::resolve_tower_damage`'s
-/// instant hitscan, not a timing change: the damage it represents already
-/// applied the moment the tick ran, this only gives the player something to
-/// see. `color` lets the caller tie a projectile back to the archetype that
-/// fired it (see [`tower_color`]).
+/// gone), carrying `damage`/`poison` so `sync::update_projectiles` can
+/// apply them to `target_id` the moment it actually arrives — see
+/// [`crate::components::Projectile`]. `kind` (the archetype that fired it)
+/// picks both its color (see [`tower_color`]) and its speed (see
+/// [`projectile_speed`]), fixed for this shot's whole flight.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn spawn_projectile(
     commands: &mut Commands,
     origin: Vec3,
     last_known_target: Vec3,
     target_enemy: Option<Entity>,
-    color: Color,
+    target_id: u32,
+    damage: i32,
+    poison: Option<PoisonStatus>,
+    kind: TowerKind,
 ) {
     let mut spawn_translation = origin;
     spawn_translation.z = PROJECTILE_Z;
     commands.spawn((
         Sprite {
-            color,
+            color: tower_color(kind),
             custom_size: Some(PROJECTILE_SIZE),
             ..default()
         },
         Transform::from_translation(spawn_translation),
         Projectile {
             target_enemy,
+            target_id,
+            damage,
+            poison,
             last_known_target,
             elapsed: 0.0,
             max_lifetime: PROJECTILE_MAX_LIFETIME_SECS,
+            speed: projectile_speed(kind),
         },
         ProjectileSprite,
+        PlayingUi,
+    ));
+}
+
+/// Spawns the non-moving impact burst for an instant melee-range hit
+/// (Menara Tombak, or Wira's automatic attack) at `target`, the hit enemy's
+/// current world position. Unlike [`spawn_projectile`] there's no target to
+/// chase: `sync::update_melee_impacts` just grows and fades it in place,
+/// then despawns it.
+pub(crate) fn spawn_melee_impact(commands: &mut Commands, target: Vec3) {
+    let mut spawn_translation = target;
+    spawn_translation.z = MELEE_IMPACT_Z;
+    commands.spawn((
+        Sprite {
+            color: MELEE_IMPACT_COLOR,
+            custom_size: Some(MELEE_IMPACT_SIZE),
+            ..default()
+        },
+        Transform::from_translation(spawn_translation),
+        MeleeImpact {
+            elapsed: 0.0,
+            max_lifetime: MELEE_IMPACT_MAX_LIFETIME_SECS,
+        },
         PlayingUi,
     ));
 }
@@ -363,68 +442,80 @@ pub(crate) fn enemy_world_position(
 }
 
 /// Placeholder enemy art: a small colored quad per archetype, tagged with
-/// the enemy's [`EnemyId`] so `sync::sync_enemies` can keep this exact
-/// entity alive (and projectiles keep chasing it) for as long as the enemy
-/// lives — the same solid-`Sprite` idiom as [`spawn_tower_sprite`].
+/// the enemy's [`EnemyId`] so `sync::sync_enemy_render_state` can keep this
+/// exact entity alive (and projectiles keep chasing it) for as long as the
+/// enemy lives — the same solid-`Sprite` idiom as [`spawn_tower_sprite`].
+/// Its floating HP bar (background + fill) is spawned as its children, in
+/// bar-local space centered on `Vec2::ZERO`, so `Transform` propagation
+/// carries the parent's interpolated position to the bar for free — no
+/// `PlayingUi` marker on the children, since despawning this parent entity
+/// (in `sync::sync_enemy_render_state` or `screens::despawn_playing`)
+/// recursively despawns them along with it.
 pub(crate) fn spawn_enemy_sprite(
     commands: &mut Commands,
     enemy: &EnemyUnit,
     path: &[GridPosition],
     state_size: (i32, i32),
 ) {
-    commands.spawn((
-        Sprite {
-            color: enemy_color(enemy.kind),
-            custom_size: Some(ENEMY_SIZE),
-            ..default()
-        },
-        Transform::from_translation(enemy_world_position(enemy, path, state_size)),
-        EnemySprite,
-        EnemyId(enemy.id),
-        PlayingUi,
-    ));
+    let pos = enemy_world_position(enemy, path, state_size);
+    let bar_center = Vec2::new(
+        0.0,
+        ENEMY_SIZE.y / 2.0 + ENEMY_HP_BAR_GAP + ENEMY_HP_BAR_SIZE.y / 2.0,
+    );
+    let ratio = enemy_hp_ratio(enemy);
+    commands
+        .spawn((
+            Sprite {
+                color: enemy_color(enemy.kind),
+                custom_size: Some(ENEMY_SIZE),
+                ..default()
+            },
+            Transform::from_translation(pos),
+            EnemySprite,
+            EnemyId(enemy.id),
+            EnemyRenderPos {
+                prev: pos,
+                curr: pos,
+            },
+            PlayingUi,
+        ))
+        .with_children(|parent| {
+            parent.spawn((
+                Sprite {
+                    color: BAR_BACKGROUND_COLOR,
+                    custom_size: Some(ENEMY_HP_BAR_SIZE),
+                    ..default()
+                },
+                Transform::from_translation(bar_center.extend(ENEMY_HP_BAR_Z - ENEMY_Z)),
+                EnemyHpBar,
+            ));
+            parent.spawn((
+                Sprite {
+                    color: HP_BAR_EMPTY_COLOR.mix(&HP_BAR_FULL_COLOR, ratio),
+                    custom_size: Some(bar_fill_size(ENEMY_HP_BAR_SIZE, ratio)),
+                    anchor: Anchor::CenterLeft,
+                    ..default()
+                },
+                Transform::from_translation(
+                    bar_fill_origin(bar_center, ENEMY_HP_BAR_SIZE)
+                        .extend(ENEMY_HP_BAR_Z + 0.01 - ENEMY_Z),
+                ),
+                EnemyHpBarFill,
+                EnemyId(enemy.id),
+            ));
+        });
 }
 
-/// The two quads of an enemy's floating HP bar. Tagged [`EnemyHpBar`]
-/// rather than [`EnemySprite`] and spawned as siblings rather than children
-/// of the enemy quad: both width and color track HP, which changes every
-/// tick, so `sync::sync_enemies` rebuilds the whole set each time it runs —
-/// no parent/child bookkeeping and no per-bar HP diffing.
-pub(crate) fn spawn_enemy_hp_bar(
-    commands: &mut Commands,
-    enemy: &EnemyUnit,
-    path: &[GridPosition],
-    state_size: (i32, i32),
-) {
-    let translation = enemy_world_position(enemy, path, state_size);
-    let bar_center = Vec2::new(
-        translation.x,
-        translation.y + ENEMY_SIZE.y / 2.0 + ENEMY_HP_BAR_GAP + ENEMY_HP_BAR_SIZE.y / 2.0,
-    );
-    commands.spawn((
-        Sprite {
-            color: BAR_BACKGROUND_COLOR,
-            custom_size: Some(ENEMY_HP_BAR_SIZE),
-            ..default()
-        },
-        Transform::from_translation(bar_center.extend(ENEMY_HP_BAR_Z)),
-        EnemyHpBar,
-        PlayingUi,
-    ));
+/// Resizes/recolors an already-spawned HP-bar fill quad for an enemy's
+/// current HP, without touching its (parent-relative, constant) position.
+/// Called every tick by `sync::sync_enemy_render_state` on the
+/// [`EnemyHpBarFill`] child of a still-alive [`EnemySprite`], replacing the
+/// old despawn-and-respawn-the-whole-bar idiom now that the bar rides along
+/// with its parent's interpolated `Transform` automatically.
+pub(crate) fn update_enemy_hp_bar_fill(sprite: &mut Sprite, enemy: &EnemyUnit) {
     let ratio = enemy_hp_ratio(enemy);
-    commands.spawn((
-        Sprite {
-            color: HP_BAR_EMPTY_COLOR.mix(&HP_BAR_FULL_COLOR, ratio),
-            custom_size: Some(bar_fill_size(ENEMY_HP_BAR_SIZE, ratio)),
-            anchor: Anchor::CenterLeft,
-            ..default()
-        },
-        Transform::from_translation(
-            bar_fill_origin(bar_center, ENEMY_HP_BAR_SIZE).extend(ENEMY_HP_BAR_Z + 0.01),
-        ),
-        EnemyHpBar,
-        PlayingUi,
-    ));
+    sprite.custom_size = Some(bar_fill_size(ENEMY_HP_BAR_SIZE, ratio));
+    sprite.color = HP_BAR_EMPTY_COLOR.mix(&HP_BAR_FULL_COLOR, ratio);
 }
 
 /// Share of an enemy's max HP still standing, `0.0..=1.0`.
