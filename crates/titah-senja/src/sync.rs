@@ -3,16 +3,17 @@ use bevy::text::TextBounds;
 use bevy::window::WindowResized;
 
 use crate::components::{
-    BuildingInfoPanel, BuildingSelectionPanel, EnemyHpBar, EnemyId, EnemySprite, GateTile,
-    HoveredBuildOption, Level, NyawaRakyatBar, NyawaRakyatBarFill, Projectile, ResourceHud,
-    TowerRangeIndicator, TowerSprite, WiraSprite,
+    BuildingInfoPanel, BuildingSelectionPanel, EnemyHpBarFill, EnemyId, EnemyRenderPos, EnemySprite,
+    GateTile, HoveredBuildOption, Level, MeleeImpact, NyawaRakyatBar, NyawaRakyatBarFill, Projectile,
+    ResourceHud, TowerRangeIndicator, TowerSprite, WiraSprite,
 };
 use crate::game::{TowerKind, tower_stats};
 use crate::render::{
-    PROJECTILE_ARRIVAL_EPSILON, PROJECTILE_SPEED, bar_fill_size, cell_to_world,
-    enemy_world_position, gate_color, hud_layout, hud_text, nyawa_bar_layout, nyawa_ratio,
-    spawn_enemy_hp_bar, spawn_enemy_sprite, spawn_projectile, spawn_tower_range_indicator,
-    spawn_tower_sprite, tower_color, window_half_extent, wira_color,
+    MELEE_IMPACT_MAX_SCALE, MELEE_IMPACT_SIZE, PROJECTILE_ARRIVAL_EPSILON, PROJECTILE_SPEED,
+    bar_fill_size, cell_to_world, enemy_world_position, gate_color, hud_layout, hud_text,
+    nyawa_bar_layout, nyawa_ratio, spawn_enemy_sprite, spawn_melee_impact, spawn_projectile,
+    spawn_tower_range_indicator, spawn_tower_sprite, tower_color, update_enemy_hp_bar_fill,
+    window_half_extent,
 };
 
 /// Keeps the Emas/Nyawa Rakyat HUD text in sync with `GameState`.
@@ -129,15 +130,23 @@ pub fn sync_towers(
 /// (`update_projectiles`), so an enemy's entity has to survive for as long
 /// as the enemy does. Instead the quads are diffed by `EnemyId` — moved in
 /// place while their id is still in `GameState.enemies`, spawned when a new
-/// id appears, despawned when one is gone. The HP bars have no such
-/// constraint and their width/color change every tick anyway, so they keep
-/// the cheaper rebuild-everything idiom.
+/// id appears, despawned when one is gone (which recursively despawns its
+/// HP-bar children too). Each surviving enemy's HP-bar fill quad is resized
+/// and recolored in place rather than despawned/respawned — since it's a
+/// child of the enemy quad, it doesn't need its own position bookkeeping and
+/// rides along with `interpolate_enemy_transforms`'s smoothing for free.
+///
+/// This runs once per 0.5s fixed tick (gated on `level.is_changed()`) and
+/// only updates each enemy's [`EnemyRenderPos`] snapshot rather than its
+/// `Transform` directly — `interpolate_enemy_transforms` is what actually
+/// moves the sprite, every render frame, by blending between the last two
+/// snapshots this system recorded.
 #[allow(clippy::needless_pass_by_value)] // Bevy systems require Res<T> by value, not &Res<T>
-pub fn sync_enemies(
+pub fn sync_enemy_render_state(
     mut commands: Commands,
     level: Res<Level>,
-    mut existing: Query<(Entity, &EnemyId, &mut Transform), With<EnemySprite>>,
-    bars: Query<Entity, With<EnemyHpBar>>,
+    mut existing: Query<(Entity, &EnemyId, &mut EnemyRenderPos), With<EnemySprite>>,
+    mut hp_fills: Query<(&EnemyId, &mut Sprite), With<EnemyHpBarFill>>,
 ) {
     if !level.is_changed() {
         return;
@@ -145,17 +154,20 @@ pub fn sync_enemies(
     let state = &level.state;
     let state_size = (state.grid_width, state.grid_height);
 
-    for entity in &bars {
-        commands.entity(entity).despawn();
-    }
-
     let mut already_drawn: Vec<u32> = Vec::with_capacity(state.enemies.len());
-    for (entity, id, mut transform) in &mut existing {
+    for (entity, id, mut render_pos) in &mut existing {
         if let Some(enemy) = state.enemies.iter().find(|enemy| enemy.id == id.0) {
-            transform.translation = enemy_world_position(enemy, &state.path, state_size);
+            render_pos.prev = render_pos.curr;
+            render_pos.curr = enemy_world_position(enemy, &state.path, state_size);
             already_drawn.push(id.0);
         } else {
             commands.entity(entity).despawn();
+        }
+    }
+
+    for (id, mut sprite) in &mut hp_fills {
+        if let Some(enemy) = state.enemies.iter().find(|enemy| enemy.id == id.0) {
+            update_enemy_hp_bar_fill(&mut sprite, enemy);
         }
     }
 
@@ -163,7 +175,23 @@ pub fn sync_enemies(
         if !already_drawn.contains(&enemy.id) {
             spawn_enemy_sprite(&mut commands, enemy, &state.path, state_size);
         }
-        spawn_enemy_hp_bar(&mut commands, enemy, &state.path, state_size);
+    }
+}
+
+/// Glides each enemy quad smoothly between its last two tick-time positions
+/// (`EnemyRenderPos`, recorded by `sync_enemy_render_state`), rather than
+/// snapping once per 0.5s tick. Runs every `Update` frame — no
+/// `is_changed()` gate — and blends using `Time::<Fixed>::overstep_fraction()`,
+/// the fraction of the way into the next fixed tick the current render
+/// frame falls at.
+#[allow(clippy::needless_pass_by_value)] // Bevy systems require Res<T> by value, not &Res<T>
+pub fn interpolate_enemy_transforms(
+    fixed_time: Res<Time<Fixed>>,
+    mut query: Query<(&EnemyRenderPos, &mut Transform), With<EnemySprite>>,
+) {
+    let t = fixed_time.overstep_fraction();
+    for (render_pos, mut transform) in &mut query {
+        transform.translation = render_pos.prev.lerp(render_pos.curr, t);
     }
 }
 
@@ -230,16 +258,19 @@ pub fn sync_tower_range_indicator(
     }
 }
 
-/// Spawns one visual projectile per tower/enemy pair a tower actually
-/// damaged this tick, plus one per enemy Wira just hit. Both read back
-/// state `advance_game_tick` already populated this tick —
-/// `tower_attack_targets` (`game::GameState::resolve_tower_damage`) and
+/// Spawns one visual projectile per ranged tower/enemy pair that tower just
+/// fired at, plus a non-moving impact burst per enemy a melee tower or Wira
+/// just hit. All three read back state `advance_game_tick` already
+/// populated this tick — `tower_attack_targets` and
+/// `melee_attack_targets` (`game::GameState::resolve_tower_damage`) and
 /// `wira_attack_targets` (`game::GameState::resolve_wira_attack`) — rather
 /// than re-deriving a range check here, since towers are single-target
 /// (nearest enemy only) and Wira has a cooldown: either re-derived check
 /// could show a projectile for a hit that didn't actually happen. Purely
-/// cosmetic: it never touches `Level`, so it can't affect damage timing or
-/// balance. Doesn't follow the despawn-everything-and-respawn idiom other
+/// cosmetic: it never touches `Level`. Note the *ranged* damage these
+/// projectiles depict is itself delayed inside `GameState` (see
+/// `game::PendingHit`), so the shot and its damage roughly coincide — but
+/// that timing lives in `game`, not here. Doesn't follow the despawn-everything-and-respawn idiom other
 /// sync systems here use — each projectile is an independent, short-lived
 /// visual `update_projectiles` retires on its own, not a persistent set
 /// rebuilt from `Level`.
@@ -279,18 +310,20 @@ pub fn spawn_attack_projectiles(
         );
     }
 
-    let wira_origin = cell_to_world(state.wira.position, state.grid_width, state.grid_height);
-    for &enemy_id in &state.wira_attack_targets {
-        let Some((target, position)) = live_enemy(enemy_id) else {
+    // Melee hits (Menara Tombak, Wira) landed instantly and have no travel
+    // distance, so they get a burst at the victim instead of a shot.
+    for &enemy_id in &state.melee_attack_targets {
+        let Some((_, position)) = live_enemy(enemy_id) else {
             continue;
         };
-        spawn_projectile(
-            &mut commands,
-            wira_origin,
-            position,
-            Some(target),
-            wira_color(),
-        );
+        spawn_melee_impact(&mut commands, position);
+    }
+
+    for &enemy_id in &state.wira_attack_targets {
+        let Some((_, position)) = live_enemy(enemy_id) else {
+            continue;
+        };
+        spawn_melee_impact(&mut commands, position);
     }
 }
 
@@ -336,5 +369,33 @@ pub fn update_projectiles(
             continue;
         }
         transform.translation += to_target / distance * step;
+    }
+}
+
+/// Grows and fades every melee/Wira impact burst in place, despawning it
+/// once its `max_lifetime` elapses. Unlike `update_projectiles` there's no
+/// target to chase and no arrival check: the hit already landed on the tick
+/// that spawned this, so the burst is pure decay. Runs off `Time` rather
+/// than the `FixedUpdate` tick, so it animates smoothly at whatever frame
+/// rate the window renders at.
+#[allow(clippy::needless_pass_by_value)] // Bevy systems require Res<T> by value, not &Res<T>
+pub fn update_melee_impacts(
+    mut commands: Commands,
+    time: Res<Time>,
+    mut impacts: Query<(Entity, &mut MeleeImpact, &mut Sprite)>,
+) {
+    let dt = time.delta_secs();
+    for (entity, mut impact, mut sprite) in &mut impacts {
+        impact.elapsed += dt;
+        if impact.elapsed >= impact.max_lifetime {
+            commands.entity(entity).despawn();
+            continue;
+        }
+        // `max_lifetime` is a positive constant, so this can't divide by
+        // zero; the clamp only guards a hand-built component.
+        let progress = (impact.elapsed / impact.max_lifetime.max(f32::EPSILON)).clamp(0.0, 1.0);
+        sprite.custom_size =
+            Some(MELEE_IMPACT_SIZE * (1.0 + (MELEE_IMPACT_MAX_SCALE - 1.0) * progress));
+        sprite.color = sprite.color.with_alpha(1.0 - progress);
     }
 }

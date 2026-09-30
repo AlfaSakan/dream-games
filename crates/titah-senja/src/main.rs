@@ -30,8 +30,9 @@ use screens::{
     sync_building_info_panel, sync_wira_info_panel, track_build_option_hover,
 };
 use sync::{
-    reposition_hud_on_resize, spawn_attack_projectiles, sync_enemies, sync_gate_tile, sync_hud,
-    sync_nyawa_bar, sync_towers, sync_tower_range_indicator, sync_wira, update_projectiles,
+    interpolate_enemy_transforms, reposition_hud_on_resize, spawn_attack_projectiles,
+    sync_enemy_render_state, sync_gate_tile, sync_hud, sync_nyawa_bar, sync_towers,
+    sync_tower_range_indicator, sync_wira, update_melee_impacts, update_projectiles,
 };
 
 #[allow(clippy::too_many_lines)] // one App-builder chain, not a candidate for splitting up
@@ -113,7 +114,12 @@ fn main() {
         // doc comment for how each branch derives what to show.
         .add_systems(
             FixedUpdate,
-            (advance_game_tick, spawn_attack_projectiles, check_level_outcome)
+            (
+                advance_game_tick,
+                spawn_attack_projectiles,
+                sync_enemy_render_state,
+                check_level_outcome,
+            )
                 .chain()
                 .run_if(in_state(AppState::Playing)),
         )
@@ -133,9 +139,10 @@ fn main() {
                 handle_grid_click,
                 trigger_wave_early,
                 sync_towers,
-                sync_enemies,
+                interpolate_enemy_transforms,
                 sync_tower_range_indicator,
                 update_projectiles,
+                update_melee_impacts,
                 sync_wira,
                 sync_gate_tile,
                 sync_nyawa_bar,

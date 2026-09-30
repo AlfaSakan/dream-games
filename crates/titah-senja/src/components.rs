@@ -49,27 +49,48 @@ pub struct ResourceHud;
 pub struct TowerSprite;
 
 /// Marker on the quad standing in for a live enemy — one entity per
-/// `GameState.enemies` entry, kept alive across ticks by `sync_enemies`'s
-/// id-keyed diff (its HP bar is [`EnemyHpBar`] instead, which is still
-/// rebuilt wholesale).
+/// `GameState.enemies` entry, kept alive across ticks by
+/// `sync::sync_enemy_render_state`'s id-keyed diff. Its HP bar
+/// ([`EnemyHpBar`]/[`EnemyHpBarFill`]) is spawned as its children, so both
+/// glide with it for free once `sync::interpolate_enemy_transforms`
+/// interpolates this entity's `Transform` — only the fill's width/color
+/// still needs a per-tick update.
 #[derive(Component)]
 pub struct EnemySprite;
 
-/// The [`game::EnemyUnit::id`] an [`EnemySprite`] stands for. What makes an
-/// enemy's `Entity` addressable across ticks: `sync::sync_enemies` matches
-/// it against `GameState.enemies` to decide move/spawn/despawn, and
+/// The [`game::EnemyUnit::id`] an [`EnemySprite`] (or its HP-bar-fill child)
+/// stands for. What makes an enemy's `Entity` addressable across ticks:
+/// `sync::sync_enemy_render_state` matches it against `GameState.enemies` to
+/// decide move/spawn/despawn and to find the fill quad to update, and
 /// `sync::spawn_attack_projectiles` resolves an attack's target id to the
 /// `Entity` its projectile then homes toward.
 #[derive(Component)]
 pub struct EnemyId(pub u32);
 
-/// Marker on the two quads making up an enemy's floating HP bar. Separate
-/// from [`EnemySprite`] because the bar's width and color track HP, which
-/// changes every tick: it keeps `sync_towers`'s
-/// despawn-everything-and-respawn idiom while the enemy quad it hangs over
-/// is diffed in place.
+/// Snapshot of an [`EnemySprite`]'s world position at the start and end of
+/// the fixed tick that just ran. `sync::interpolate_enemy_transforms` blends
+/// between `prev` and `curr` every render frame using
+/// `Time::<Fixed>::overstep_fraction()`, so the sprite glides smoothly at
+/// 60fps instead of snapping once per 0.5s tick. `prev == curr` on spawn so
+/// a freshly spawned enemy doesn't interpolate from a stale position.
+#[derive(Component)]
+pub struct EnemyRenderPos {
+    pub prev: Vec3,
+    pub curr: Vec3,
+}
+
+/// Marker on the static background quad of an enemy's floating HP bar,
+/// spawned once as a child of its [`EnemySprite`] and never updated again —
+/// only the fill quad ([`EnemyHpBarFill`]) changes after that.
 #[derive(Component)]
 pub struct EnemyHpBar;
+
+/// Marker on the fill quad of an enemy's floating HP bar — a child of an
+/// [`EnemySprite`], also carrying that same enemy's [`EnemyId`] so
+/// `sync::sync_enemy_render_state` can find and resize/recolor it by HP
+/// every tick without touching its (parent-relative, constant) position.
+#[derive(Component)]
+pub struct EnemyHpBarFill;
 
 /// Marker on the gate cell's sprite — the last cell of `GameState.path`,
 /// the one enemies reach to cost Nyawa Rakyat. Carried *instead of*
@@ -287,6 +308,20 @@ pub struct Projectile {
     /// Hard despawn deadline. Arrival normally retires a projectile long
     /// before this; it only catches the pathological case of a target that
     /// somehow never converges.
+    pub max_lifetime: f32,
+}
+
+/// A brief, non-moving impact-burst visual for an instant melee-range hit
+/// (`TowerKind::MenaraTombak` or Wira's automatic attack) — these have no
+/// meaningful travel distance, so unlike [`Projectile`] they don't chase a
+/// target; they just play a short grow-and-fade burst at the hit enemy's
+/// position. Spawned by `sync::spawn_attack_projectiles`, animated and
+/// retired by `sync::update_melee_impacts`.
+#[derive(Component, Debug)]
+pub struct MeleeImpact {
+    /// Seconds since the burst started, checked against `max_lifetime`.
+    pub elapsed: f32,
+    /// How long the whole burst lasts, in seconds.
     pub max_lifetime: f32,
 }
 
