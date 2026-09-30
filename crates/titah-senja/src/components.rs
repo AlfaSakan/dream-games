@@ -309,6 +309,10 @@ pub struct Projectile {
     /// before this; it only catches the pathological case of a target that
     /// somehow never converges.
     pub max_lifetime: f32,
+    /// World units per second this shot travels, fixed at spawn time from
+    /// the firing tower's kind (`render::projectile_speed`) — lets
+    /// different tower archetypes' shots move at different visual speeds.
+    pub speed: f32,
 }
 
 /// A brief, non-moving impact-burst visual for an instant melee-range hit

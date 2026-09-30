@@ -9,11 +9,10 @@ use crate::components::{
 };
 use crate::game::{TowerKind, tower_stats};
 use crate::render::{
-    MELEE_IMPACT_MAX_SCALE, MELEE_IMPACT_SIZE, PROJECTILE_ARRIVAL_EPSILON, PROJECTILE_SPEED,
-    bar_fill_size, cell_to_world, enemy_world_position, gate_color, hud_layout, hud_text,
-    nyawa_bar_layout, nyawa_ratio, spawn_enemy_sprite, spawn_melee_impact, spawn_projectile,
-    spawn_tower_range_indicator, spawn_tower_sprite, tower_color, update_enemy_hp_bar_fill,
-    window_half_extent,
+    MELEE_IMPACT_MAX_SCALE, MELEE_IMPACT_SIZE, PROJECTILE_ARRIVAL_EPSILON, bar_fill_size,
+    cell_to_world, enemy_world_position, gate_color, hud_layout, hud_text, nyawa_bar_layout,
+    nyawa_ratio, spawn_enemy_sprite, spawn_melee_impact, spawn_projectile,
+    spawn_tower_range_indicator, spawn_tower_sprite, update_enemy_hp_bar_fill, window_half_extent,
 };
 
 /// Keeps the Emas/Nyawa Rakyat HUD text in sync with `GameState`.
@@ -301,13 +300,7 @@ pub fn spawn_attack_projectiles(
             continue;
         };
         let origin = cell_to_world(tower_cell, state.grid_width, state.grid_height);
-        spawn_projectile(
-            &mut commands,
-            origin,
-            position,
-            Some(target),
-            tower_color(tower.kind),
-        );
+        spawn_projectile(&mut commands, origin, position, Some(target), tower.kind);
     }
 
     // Melee hits (Menara Tombak, Wira) landed instantly and have no travel
@@ -328,7 +321,8 @@ pub fn spawn_attack_projectiles(
 }
 
 /// Steers every in-flight projectile toward its target's *live* position at
-/// `PROJECTILE_SPEED` and despawns it on arrival — pure visual animation,
+/// its own `Projectile::speed` (fixed per shot at spawn time by the firing
+/// tower's archetype) and despawns it on arrival — pure visual animation,
 /// decoupled from the `FixedUpdate` tick rate that spawned it
 /// (`spawn_attack_projectiles`), so projectiles glide smoothly at whatever
 /// frame rate the window renders at. Re-reading the target's `Transform`
@@ -347,8 +341,8 @@ pub fn update_projectiles(
     enemies: Query<&Transform, (With<EnemyId>, Without<Projectile>)>,
 ) {
     let dt = time.delta_secs();
-    let step = PROJECTILE_SPEED * dt;
     for (entity, mut projectile, mut transform) in &mut projectiles {
+        let step = projectile.speed * dt;
         projectile.elapsed += dt;
         match projectile.target_enemy.map(|target| enemies.get(target)) {
             Some(Ok(target)) => projectile.last_known_target = target.translation,

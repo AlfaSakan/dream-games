@@ -5,9 +5,8 @@ use bevy::text::TextBounds;
 
 use crate::components::{
     EnemyHpBar, EnemyHpBarFill, EnemyId, EnemyRenderPos, EnemySprite, GateTile, GridTile, Level,
-    MeleeImpact, NyawaRakyatBar,
-    NyawaRakyatBarFill, PlayingUi, Projectile, ProjectileSprite, ResourceHud, TowerRangeIndicator,
-    TowerSprite, WiraSprite,
+    MeleeImpact, NyawaRakyatBar, NyawaRakyatBarFill, PlayingUi, Projectile, ProjectileSprite,
+    ResourceHud, TowerRangeIndicator, TowerSprite, WiraSprite,
 };
 use crate::game::{
     EARLY_WAVE_BONUS_EMAS, EnemyKind, EnemyUnit, GameState, GridPosition, MAX_TOWER_TIER,
@@ -108,23 +107,50 @@ const PROJECTILE_SIZE: Vec2 = Vec2::splat(8.0 * SCALE);
 /// (`Time::<Fixed>` is configured to `TICK_DURATION_SECS` in `main.rs`, so a
 /// tick really is that many real seconds).
 #[allow(clippy::cast_precision_loss)] // small tick counts (single digits), far under f32's 23-bit mantissa
-const PROJECTILE_SECONDS_PER_CELL: f32 = PROJECTILE_TRAVEL_TICKS_PER_CELL as f32 * TICK_DURATION_SECS;
-/// How fast a projectile closes on its target, in world units per second.
-/// A ranged tower's damage no longer lands the tick it fires: `game` queues
-/// it for `game::PROJECTILE_TRAVEL_TICKS_PER_CELL` ticks per cell of
-/// distance, so the shot has to *visibly travel* for the hit to read as
-/// "the arrow arrived." Derived as `TILE_SIZE / PROJECTILE_SECONDS_PER_CELL`
-/// so the visual shot crosses each cell in exactly the time
-/// `game::resolve_pending_hits` takes to apply that cell's worth of delay —
-/// retune `game::PROJECTILE_TRAVEL_TICKS_PER_CELL`/`game::TICK_DURATION_SECS`
-/// to change attack pacing, don't hand-tune this independently, or the
-/// arrow and the HP drop will drift apart again.
+const PROJECTILE_SECONDS_PER_CELL: f32 =
+    PROJECTILE_TRAVEL_TICKS_PER_CELL as f32 * TICK_DURATION_SECS;
+/// Base speed a projectile closes on its target at, in world units per
+/// second — used as-is by [`TowerKind::MenaraSumpitan`], and scaled per
+/// archetype by [`projectile_speed`] (e.g. [`TowerKind::MenaraPemanah`]
+/// shoots faster). A ranged tower's damage no longer lands the tick it
+/// fires: `game` queues it for `game::PROJECTILE_TRAVEL_TICKS_PER_CELL`
+/// ticks per cell of distance, so the shot has to *visibly travel* for the
+/// hit to read as "the arrow arrived." Derived as
+/// `TILE_SIZE / PROJECTILE_SECONDS_PER_CELL` so a shot at this base speed
+/// crosses each cell in exactly the time `game::resolve_pending_hits` takes
+/// to apply that cell's worth of delay. An archetype whose
+/// [`projectile_speed`] differs from this base value will visually arrive
+/// slightly before or after its damage actually lands — accepted as a minor
+/// cosmetic trade-off for [`TowerKind::MenaraPemanah`], which is tuned to
+/// *feel* fast rather than to stay millisecond-exact with `game`'s hit
+/// timing (see [`GameState::resolve_tower_damage`]'s doc comment for why the
+/// two are independent knobs).
 pub(crate) const PROJECTILE_SPEED: f32 = TILE_SIZE / PROJECTILE_SECONDS_PER_CELL;
+/// Multiplier on [`PROJECTILE_SPEED`] for [`TowerKind::MenaraPemanah`]'s
+/// shots specifically, so its arrow reads as faster than
+/// [`TowerKind::MenaraSumpitan`]'s dart. Placeholder economy value (see
+/// `game::TowerKind::place_cost`).
+const MENARA_PEMANAH_PROJECTILE_SPEED_MULTIPLIER: f32 = 1.5;
+/// How fast a shot fired by a tower of `kind` closes on its target, in world
+/// units per second. Stored on the spawned [`Projectile`] itself
+/// (`spawn_projectile`) so `sync::update_projectiles` can move each
+/// in-flight shot at its own speed rather than one shared global rate.
+#[must_use]
+pub(crate) fn projectile_speed(kind: TowerKind) -> f32 {
+    match kind {
+        TowerKind::MenaraPemanah => PROJECTILE_SPEED * MENARA_PEMANAH_PROJECTILE_SPEED_MULTIPLIER,
+        // `MenaraTombak` never spawns a `Projectile` (melee hits are
+        // instant), so this arm is unreachable in practice — included only
+        // so the match stays exhaustive if that ever changes.
+        TowerKind::MenaraSumpitan | TowerKind::MenaraTombak => PROJECTILE_SPEED,
+    }
+}
 /// Hard upper bound on a projectile's lifetime, in seconds. Comfortably
 /// longer than the worst-case travel time (longest tower range ×
-/// `PROJECTILE_SECONDS_PER_CELL`) so a max-range shot always visually
-/// arrives before this timeout would retire it — this is a safety net for a
-/// target that fully outruns its shot, not the normal arrival path.
+/// `PROJECTILE_SECONDS_PER_CELL`, at the base [`PROJECTILE_SPEED`]) so a
+/// max-range shot always visually arrives before this timeout would retire
+/// it — this is a safety net for a target that fully outruns its shot, not
+/// the normal arrival path.
 pub(crate) const PROJECTILE_MAX_LIFETIME_SECS: f32 = PROJECTILE_SECONDS_PER_CELL * 6.0;
 /// How close a projectile must get to its target before it counts as having
 /// arrived, in world units — half its own quad, so it despawns the frame it
@@ -341,20 +367,21 @@ pub(crate) fn spawn_tower_range_indicator(
 /// gone) — a cosmetic overlay on top of `game::resolve_tower_damage`'s
 /// instant hitscan, not a timing change: the damage it represents already
 /// applied the moment the tick ran, this only gives the player something to
-/// see. `color` lets the caller tie a projectile back to the archetype that
-/// fired it (see [`tower_color`]).
+/// see. `kind` (the archetype that fired it) picks both its color (see
+/// [`tower_color`]) and its speed (see [`projectile_speed`]), fixed for this
+/// shot's whole flight.
 pub(crate) fn spawn_projectile(
     commands: &mut Commands,
     origin: Vec3,
     last_known_target: Vec3,
     target_enemy: Option<Entity>,
-    color: Color,
+    kind: TowerKind,
 ) {
     let mut spawn_translation = origin;
     spawn_translation.z = PROJECTILE_Z;
     commands.spawn((
         Sprite {
-            color,
+            color: tower_color(kind),
             custom_size: Some(PROJECTILE_SIZE),
             ..default()
         },
@@ -364,6 +391,7 @@ pub(crate) fn spawn_projectile(
             last_known_target,
             elapsed: 0.0,
             max_lifetime: PROJECTILE_MAX_LIFETIME_SECS,
+            speed: projectile_speed(kind),
         },
         ProjectileSprite,
         PlayingUi,
@@ -450,7 +478,10 @@ pub(crate) fn spawn_enemy_sprite(
             Transform::from_translation(pos),
             EnemySprite,
             EnemyId(enemy.id),
-            EnemyRenderPos { prev: pos, curr: pos },
+            EnemyRenderPos {
+                prev: pos,
+                curr: pos,
+            },
             PlayingUi,
         ))
         .with_children(|parent| {

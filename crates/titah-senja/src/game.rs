@@ -123,6 +123,27 @@ impl TowerKind {
         }
     }
 
+    /// Fixed cooldown, in seconds, a ranged tower of this archetype takes
+    /// after firing before it can fire again — flat across all 3 tiers
+    /// (only damage scales with tier, via [`tower_stats`]). Independent of
+    /// the target's distance, unlike the shot's travel delay (see
+    /// [`PROJECTILE_TRAVEL_TICKS_PER_CELL`]); see
+    /// [`GameState::resolve_tower_damage`] for how the two combine.
+    /// Placeholder economy value (see [`TowerKind::place_cost`]):
+    /// `MenaraSumpitan` is deliberately slower than `MenaraPemanah` since its
+    /// power is meant to come from poison `DoT`, not fire-rate, matching its
+    /// low [`TowerKind::base_damage`].
+    #[must_use]
+    pub fn attack_cooldown_secs(self) -> f32 {
+        match self {
+            // Melee never reads this — it has no travel delay and fires
+            // every tick it has a target in range instead.
+            Self::MenaraTombak => 0.0,
+            Self::MenaraPemanah => 1.0,
+            Self::MenaraSumpitan => 1.5,
+        }
+    }
+
     /// Poison damage-per-tick a tier-`tier` tower of this archetype applies
     /// on hit, or `None` for archetypes without a poison `DoT`. Scales with
     /// tier using the same halves-multiplier idiom as [`tower_stats`]'s
@@ -203,13 +224,32 @@ pub fn tower_stats(kind: TowerKind, tier: u8) -> TowerStats {
 /// A tower placed on the grid: which archetype, how far up its 3-tier
 /// upgrade path it is, and the running total of Emas sunk into it
 /// (placement + every upgrade), which is what `sell_tower` refunds from.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct PlacedTower {
     pub position: GridPosition,
     pub kind: TowerKind,
     /// Always in `1..=MAX_TOWER_TIER`.
     pub tier: u8,
     pub emas_spent: u32,
+    /// Seconds remaining before this tower can attack again. Only ranged
+    /// towers ([`TowerKind::MenaraPemanah`]/[`TowerKind::MenaraSumpitan`])
+    /// ever set this above zero — melee ([`TowerKind::MenaraTombak`]) fires
+    /// every tick since its damage is instant with no travel delay to wait
+    /// out. Set on firing to [`TowerKind::attack_cooldown_secs`], a fixed
+    /// value per archetype independent of the target's distance — unlike the
+    /// shot's travel delay (see [`PendingHit::ticks_remaining`]), which does
+    /// scale with distance. The two are no longer coupled 1:1 the way they
+    /// used to be, though at each archetype's current range/cooldown values
+    /// a shot always lands at or before the tower is ready to fire again, so
+    /// more than one of its shots in flight at once doesn't currently occur
+    /// — a longer range or shorter cooldown would change that, which the
+    /// model already supports (`pending_hits` has no per-tower limit).
+    /// Decremented by [`TICK_DURATION_SECS`] once per
+    /// [`GameState::advance_tick`] call,
+    /// regardless of that call's own `dt` argument — matching how
+    /// [`Wira::skill_cooldown`] and [`PoisonStatus::remaining_ticks`] already
+    /// count ticks rather than wall-clock time.
+    pub cooldown_secs: f32,
 }
 
 /// Why a `place_tower`/`upgrade_tower`/`sell_tower` call was rejected. Every
@@ -471,6 +511,34 @@ pub const WIRA_ATTACK_RANGE: u32 = 2;
 /// fire more than once per wave.
 pub const WIRA_ATTACK_COOLDOWN_TICKS: u32 = 6;
 
+/// How many [`GameState::advance_tick`] calls a ranged tower's shot spends
+/// in flight per cell of Chebyshev distance to its target, before its
+/// damage (and any poison payload) actually lands — see
+/// [`GameState::resolve_pending_hits`]. Ranged towers ([`TowerKind::MenaraPemanah`],
+/// [`TowerKind::MenaraSumpitan`]) queue a delayed hit instead of damaging
+/// instantly, so the damage arrives roughly when the cosmetic projectile
+/// visually reaches the enemy. Melee ([`TowerKind::MenaraTombak`]) and
+/// Wira's automatic attack have no meaningful travel distance and stay
+/// instant.
+///
+/// The render layer's projectile speed (`render::PROJECTILE_SPEED`) is a
+/// separately tuned knob: the two are meant to *feel* consistent, not to be
+/// mathematically derived from one another (`game` stays Bevy-free).
+pub const PROJECTILE_TRAVEL_TICKS_PER_CELL: u32 = 1;
+
+/// A ranged tower's shot that is still in flight: its damage (and any
+/// poison payload) lands on the enemy `target_id` once `ticks_remaining`
+/// reaches zero, applied by [`GameState::resolve_pending_hits`]. If that
+/// enemy is already gone by then (killed by another hit, or through the
+/// gate) the hit simply evaporates.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct PendingHit {
+    target_id: u32,
+    damage: i32,
+    poison: Option<PoisonStatus>,
+    ticks_remaining: u32,
+}
+
 /// Why a `move_wira` call was rejected. Mirrors [`TowerActionError`]: every
 /// rejection leaves `GameState` untouched.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -518,6 +586,18 @@ pub struct GameState {
     /// happened (single-target, since `resolve_tower_damage`) instead of
     /// re-deriving "every enemy in range" itself.
     pub tower_attack_targets: Vec<(GridPosition, u32)>,
+    /// [`EnemyUnit::id`]s a *melee* tower ([`TowerKind::MenaraTombak`])
+    /// damaged on the most recent `advance_tick` call, empty otherwise.
+    /// Same hand-off role as [`GameState::tower_attack_targets`], but these
+    /// hits are instant and have no travel distance, so
+    /// `sync::spawn_attack_projectiles` draws a non-moving impact burst at
+    /// the enemy rather than a flying projectile.
+    pub melee_attack_targets: Vec<u32>,
+    /// Ranged shots still in flight, applied by
+    /// [`GameState::resolve_pending_hits`] once their travel ticks elapse.
+    /// Internal simulation state — the Bevy layer draws the matching
+    /// projectile from [`GameState::tower_attack_targets`] instead.
+    pub(crate) pending_hits: Vec<PendingHit>,
     /// Level-authored wave sequence (ADR-0004-style: level data, not
     /// hardcoded logic). Empty means no waves at all.
     pub waves: Vec<Wave>,
@@ -600,6 +680,7 @@ impl GameState {
             kind,
             tier: 1,
             emas_spent: cost,
+            cooldown_secs: 0.0,
         });
         Ok(())
     }
@@ -716,6 +797,7 @@ impl GameState {
         self.move_enemies(dt);
         self.resolve_tower_damage();
         self.resolve_wira_attack();
+        self.resolve_pending_hits();
         self.resolve_poison_damage();
         self.resolve_deaths();
     }
@@ -730,7 +812,10 @@ impl GameState {
     /// rather than firing at nothing when no enemy is near, unlike a
     /// player-triggered skill that always consumes its use.
     /// [`GameState::wira_attack_targets`] records who was just hit, purely
-    /// for `sync::spawn_attack_projectiles`'s visual feedback.
+    /// for `sync::spawn_attack_projectiles`'s visual feedback — which draws
+    /// a non-moving impact burst (shockwave) at each victim rather than a
+    /// flying projectile, since Wira strikes at melee range and his damage
+    /// is instant (unlike a ranged tower's [`PendingHit`]).
     fn resolve_wira_attack(&mut self) {
         self.wira_attack_targets.clear();
         if self.wira.skill_cooldown > 0 {
@@ -859,35 +944,129 @@ impl GameState {
         self.nyawa_rakyat = self.nyawa_rakyat.saturating_sub(nyawa_lost);
     }
 
-    /// Applies each tower's damage to the single nearest enemy within its
-    /// [`tower_stats`] range (Chebyshev distance), once per tower per tick —
-    /// single-target, not `AoE`. Ties (equal distance) resolve to whichever
-    /// enemy comes first in `self.enemies`. A hit from a poison-applying
-    /// tower (e.g. [`TowerKind::MenaraSumpitan`], see
-    /// [`TowerKind::poison_magnitude`]) also refreshes that same enemy's
-    /// [`PoisonStatus`] outright — replacing any existing one, not stacking
-    /// with it — alongside its instant damage.
-    /// [`GameState::tower_attack_targets`] records who was just hit, purely
-    /// for `sync::spawn_attack_projectiles`'s visual feedback.
+    /// Resolves each tower's attack against the single nearest enemy within
+    /// its [`tower_stats`] range (Chebyshev distance), once per tower per
+    /// tick — single-target, not `AoE`. Ties (equal distance) resolve to
+    /// whichever enemy comes first in `self.enemies`.
+    ///
+    /// Melee ([`TowerKind::MenaraTombak`]) hits land instantly: the target
+    /// is adjacent, so there's nothing to travel. Its victims go into
+    /// [`GameState::melee_attack_targets`], which the Bevy layer draws as a
+    /// non-moving impact burst.
+    ///
+    /// Ranged towers instead *queue* a [`PendingHit`] whose damage (and any
+    /// [`TowerKind::poison_magnitude`] payload, which **refreshes** the
+    /// target's [`PoisonStatus`] outright rather than stacking) lands
+    /// [`PROJECTILE_TRAVEL_TICKS_PER_CELL`] ticks per cell of distance
+    /// later, via [`GameState::resolve_pending_hits`] — so the damage
+    /// arrives about when the cosmetic projectile visually does.
+    /// [`GameState::tower_attack_targets`] records those shots, purely so
+    /// `sync::spawn_attack_projectiles` knows to launch a flying projectile.
+    ///
+    /// Because that damage is delayed, a ranged tower also takes a cooldown
+    /// ([`PlacedTower::cooldown_secs`]) fixed per [`TowerKind`]
+    /// ([`TowerKind::attack_cooldown_secs`]) and stays silent until it
+    /// expires. Unlike the shot's travel delay, this cooldown does *not*
+    /// scale with the target's distance — the two are independent knobs, no
+    /// longer "cooldown equals travel time" by construction, even though at
+    /// each archetype's current range/cooldown values a shot still always
+    /// lands at or before the next one is queued. Melee has no travel time
+    /// and so no cooldown: it still fires every tick its target is in
+    /// range.
     fn resolve_tower_damage(&mut self) {
         self.tower_attack_targets.clear();
-        for tower in &self.towers {
+        self.melee_attack_targets.clear();
+        // Disjoint-field destructuring: the loop needs `&mut` towers (for
+        // `cooldown_secs`) at the same time as `&mut` enemies and the
+        // hand-off vectors, which the borrow checker can't see as disjoint
+        // through `&mut self`.
+        let Self {
+            towers,
+            enemies,
+            tower_attack_targets,
+            melee_attack_targets,
+            pending_hits,
+            ..
+        } = self;
+        for tower in towers.iter_mut() {
+            if tower.cooldown_secs > 0.0 {
+                tower.cooldown_secs = (tower.cooldown_secs - TICK_DURATION_SECS).max(0.0);
+                continue;
+            }
             let stats = tower_stats(tower.kind, tower.tier);
             let range = i32::try_from(stats.range).unwrap_or(i32::MAX);
-            let nearest = self
-                .enemies
+            let nearest = enemies
                 .iter_mut()
                 .filter(|enemy| chebyshev_distance(tower.position, enemy.position) <= range)
                 .min_by_key(|enemy| chebyshev_distance(tower.position, enemy.position));
-            if let Some(enemy) = nearest {
-                enemy.hp -= i32::try_from(stats.damage).unwrap_or(i32::MAX);
-                if let Some(magnitude) = tower.kind.poison_magnitude(tower.tier) {
-                    enemy.poison = Some(PoisonStatus {
-                        magnitude: i32::try_from(magnitude).unwrap_or(i32::MAX),
-                        remaining_ticks: POISON_DURATION_TICKS,
-                    });
+            let Some(enemy) = nearest else {
+                continue;
+            };
+            let damage = i32::try_from(stats.damage).unwrap_or(i32::MAX);
+            let poison = tower
+                .kind
+                .poison_magnitude(tower.tier)
+                .map(|magnitude| PoisonStatus {
+                    magnitude: i32::try_from(magnitude).unwrap_or(i32::MAX),
+                    remaining_ticks: POISON_DURATION_TICKS,
+                });
+            if matches!(tower.kind, TowerKind::MenaraTombak) {
+                enemy.hp -= damage;
+                if let Some(poison) = poison {
+                    enemy.poison = Some(poison);
                 }
-                self.tower_attack_targets.push((tower.position, enemy.id));
+                melee_attack_targets.push(enemy.id);
+            } else {
+                let distance = chebyshev_distance(tower.position, enemy.position);
+                let travel_ticks = distance.unsigned_abs() * PROJECTILE_TRAVEL_TICKS_PER_CELL;
+                pending_hits.push(PendingHit {
+                    target_id: enemy.id,
+                    damage,
+                    poison,
+                    ticks_remaining: travel_ticks,
+                });
+                tower_attack_targets.push((tower.position, enemy.id));
+                tower.cooldown_secs = tower.kind.attack_cooldown_secs();
+            }
+        }
+    }
+
+    /// Ticks every in-flight [`PendingHit`] down by one and applies the ones
+    /// that have arrived: damage, plus a poison refresh if the shot carried
+    /// one. A hit whose target is no longer in `self.enemies` (killed by
+    /// something else, or through the gate) is simply dropped.
+    ///
+    /// Runs after [`GameState::resolve_tower_damage`] within the same tick,
+    /// so a hit queued this tick is only decremented — never applied — on
+    /// the tick that fired it.
+    fn resolve_pending_hits(&mut self) {
+        // Two passes rather than mutating `self.enemies` from inside a
+        // `retain_mut` closure over `self.pending_hits`: the borrow checker
+        // can't see the two fields as disjoint through `&mut self`.
+        let mut ready = Vec::new();
+        let mut in_flight = std::mem::take(&mut self.pending_hits);
+        in_flight.retain_mut(|hit| {
+            if hit.ticks_remaining == 0 {
+                ready.push(*hit);
+                false
+            } else {
+                hit.ticks_remaining -= 1;
+                true
+            }
+        });
+        self.pending_hits = in_flight;
+
+        for hit in ready {
+            let Some(enemy) = self
+                .enemies
+                .iter_mut()
+                .find(|enemy| enemy.id == hit.target_id)
+            else {
+                continue;
+            };
+            enemy.hp -= hit.damage;
+            if let Some(poison) = hit.poison {
+                enemy.poison = Some(poison);
             }
         }
     }
@@ -977,6 +1156,8 @@ mod tests {
             },
             wira_attack_targets: Vec::new(),
             tower_attack_targets: Vec::new(),
+            melee_attack_targets: Vec::new(),
+            pending_hits: Vec::new(),
             waves: Vec::new(),
             wave_index: 0,
             wave_timer: 0.0,
@@ -1045,6 +1226,7 @@ mod tests {
                 kind: TowerKind::MenaraPemanah,
                 tier: 1,
                 emas_spent: 30,
+                cooldown_secs: 0.0,
             }]
         );
         assert_eq!(state.emas, 20);
@@ -1338,6 +1520,7 @@ mod tests {
             kind: TowerKind::MenaraTombak,
             tier: 1,
             emas_spent: 25,
+            cooldown_secs: 0.0,
         });
 
         // 50% of 25 is 12.5 -> floored to 12.
@@ -1457,18 +1640,145 @@ mod tests {
 
         state.advance_tick(0.0);
 
-        // MenaraPemanah tier 1 deals 3 damage at range 3; both enemies
-        // (Chebyshev distance 1 and 2) are in range, but only the nearer
-        // one (distance 1) is damaged — single-target, not AoE.
-        assert_eq!(state.enemies[0].hp, 7);
+        // MenaraPemanah is ranged, so the tick that fires only queues the
+        // hit: nothing has been damaged yet.
+        assert_eq!(state.enemies[0].hp, 10);
         assert_eq!(state.enemies[1].hp, 10);
         // `tower_attack_targets` (which `sync::spawn_attack_projectiles`
-        // reads to draw the projectile) must record only that same single
+        // reads to launch the projectile) must record only that same single
         // hit, not one entry per enemy in range.
         assert_eq!(
             state.tower_attack_targets,
             vec![(GridPosition { x: 0, y: 0 }, 1)]
         );
+        // Melee-only, so a ranged tower's shot never shows up here.
+        assert!(state.melee_attack_targets.is_empty());
+
+        // The nearer enemy sits at Chebyshev distance 1, so its shot lands
+        // one tick (`PROJECTILE_TRAVEL_TICKS_PER_CELL` * 1) later.
+        state.advance_tick(0.0);
+
+        // MenaraPemanah tier 1 deals 3 damage at range 3; both enemies
+        // (Chebyshev distance 1 and 2) are in range, but only the nearer
+        // one (distance 1) is damaged — single-target, not AoE.
+        assert_eq!(state.enemies[0].hp, 7);
+        assert_eq!(state.enemies[1].hp, 10);
+    }
+
+    #[test]
+    fn a_ranged_towers_damage_lands_one_tick_per_cell_of_distance() {
+        let mut state = minimal_state();
+        state.emas = 100;
+        // Out of Wira's `WIRA_ATTACK_RANGE` so his automatic attack doesn't
+        // add unrelated damage — this test is only about travel time.
+        state.wira.position = GridPosition { x: -10, y: -10 };
+        state
+            .place_tower(GridPosition { x: 0, y: 0 }, TowerKind::MenaraPemanah)
+            .expect("placement on an open cell should succeed");
+        state.enemies.push(EnemyUnit {
+            id: 1,
+            kind: EnemyKind::PrajuritRival,
+            hp: 10,
+            position: GridPosition { x: 2, y: 1 },
+            path_index: 2,
+            progress: 0.0,
+            poison: None,
+        });
+
+        // Chebyshev distance 2, so the shot spends
+        // 2 * `PROJECTILE_TRAVEL_TICKS_PER_CELL` ticks in flight: neither
+        // the firing tick nor the one after it damages anything. This
+        // happens to also be exactly `MenaraPemanah`'s fixed
+        // `attack_cooldown_secs` (1.0s = 2 ticks) — a coincidence of this
+        // test's chosen distance, not because cooldown is derived from
+        // travel time (see `distance_independent_fixed_cooldown_lets_a_far_shot_still_be_in_flight_when_the_next_fires`
+        // for a case where the two diverge).
+        for tick in 0..(2 * PROJECTILE_TRAVEL_TICKS_PER_CELL) {
+            state.advance_tick(0.0);
+            assert_eq!(state.enemies[0].hp, 10);
+            if tick == 0 {
+                // The firing tick: exactly one shot launched.
+                assert_eq!(
+                    state.tower_attack_targets,
+                    vec![(GridPosition { x: 0, y: 0 }, 1)]
+                );
+            } else {
+                // Still on its fixed cooldown, so it must not queue an
+                // overlapping second shot.
+                assert!(state.tower_attack_targets.is_empty());
+            }
+        }
+
+        state.advance_tick(0.0);
+
+        // The one and only shot has arrived. The tower was still burning off
+        // the last tick of its cooldown here, so this is the single 3-damage
+        // hit, not a cluster of overlapping ones.
+        assert_eq!(state.enemies[0].hp, 7);
+        assert!(state.tower_attack_targets.is_empty());
+
+        // Cooldown is now spent, so the tower is free to fire again.
+        state.advance_tick(0.0);
+        assert_eq!(
+            state.tower_attack_targets,
+            vec![(GridPosition { x: 0, y: 0 }, 1)]
+        );
+        // ...and that new shot is still in flight, so no extra damage yet.
+        assert_eq!(state.enemies[0].hp, 7);
+    }
+
+    #[test]
+    fn fixed_cooldown_does_not_shrink_for_a_near_target_the_way_the_old_distance_based_one_would() {
+        let mut state = minimal_state();
+        state.emas = 100;
+        // Out of Wira's `WIRA_ATTACK_RANGE` so his automatic attack doesn't
+        // add unrelated damage — this test is only about cooldown timing.
+        state.wira.position = GridPosition { x: -10, y: -10 };
+        state
+            .place_tower(GridPosition { x: 0, y: 0 }, TowerKind::MenaraPemanah)
+            .expect("placement on an open cell should succeed");
+        state.enemies.push(EnemyUnit {
+            id: 1,
+            kind: EnemyKind::PrajuritRival,
+            // Chebyshev distance 1: the closest possible in-range target, so
+            // the old distance-derived cooldown would have been as short as
+            // it ever gets (1 tick). The new fixed cooldown must still take
+            // its full 1.0s (3 calls, per `attack_cooldown_secs`'s
+            // check-then-decrement pattern) regardless.
+            hp: 10,
+            position: GridPosition { x: 1, y: 0 },
+            path_index: 0,
+            progress: 0.0,
+            poison: None,
+        });
+
+        state.advance_tick(0.0); // shot 1 fired; travel distance 1
+        assert_eq!(
+            state.tower_attack_targets,
+            vec![(GridPosition { x: 0, y: 0 }, 1)]
+        );
+        assert_eq!(state.enemies[0].hp, 10);
+
+        state.advance_tick(0.0); // shot 1 lands (1 tick of travel)
+        assert!(state.tower_attack_targets.is_empty());
+        assert_eq!(state.enemies[0].hp, 7);
+
+        // The old distance-derived model would have set a 1-tick cooldown
+        // for this distance, making the tower ready to fire again on this
+        // very tick. The new fixed 1.0s cooldown is still burning it off.
+        state.advance_tick(0.0);
+        assert!(state.tower_attack_targets.is_empty());
+
+        // Only now — 3 calls after the first shot, exactly as far in the
+        // future as it would be for a target at max range (Chebyshev
+        // distance 3, see `a_ranged_towers_damage_lands_one_tick_per_cell_of_distance`)
+        // — is the fixed cooldown spent and the tower free to fire again.
+        state.advance_tick(0.0);
+        assert_eq!(
+            state.tower_attack_targets,
+            vec![(GridPosition { x: 0, y: 0 }, 1)]
+        );
+        assert_eq!(state.enemies[0].hp, 7);
     }
 
     #[test]
@@ -1519,6 +1829,15 @@ mod tests {
             poison: None,
         });
 
+        state.advance_tick(0.0);
+
+        // Ranged: the firing tick neither damages nor poisons — the shot is
+        // still in flight over the one cell between tower and enemy.
+        assert_eq!(state.enemies[0].hp, 30);
+        assert_eq!(state.enemies[0].poison, None);
+
+        // One more tick (distance 1 * `PROJECTILE_TRAVEL_TICKS_PER_CELL`)
+        // and the dart arrives, carrying both its damage and its poison.
         state.advance_tick(0.0);
 
         let instant_damage = tower_stats(TowerKind::MenaraSumpitan, 1).damage;
@@ -1593,13 +1912,26 @@ mod tests {
             path_index: 1,
             progress: 0.0,
             // A stale application from some earlier, different source: a
-            // much higher magnitude and about to expire.
+            // much higher magnitude, and still running when the Sumpitan's
+            // dart lands (it has to outlive the dart's travel time for this
+            // to test refreshing rather than a natural expiry).
             poison: Some(PoisonStatus {
-                magnitude: 999,
-                remaining_ticks: 1,
+                magnitude: 50,
+                remaining_ticks: 3,
             }),
         });
 
+        // The dart is queued on the first tick and lands on the second
+        // (Chebyshev distance 1 * `PROJECTILE_TRAVEL_TICKS_PER_CELL`).
+        state.advance_tick(0.0);
+        assert_eq!(
+            state.enemies[0].poison,
+            Some(PoisonStatus {
+                magnitude: 50,
+                remaining_ticks: 2,
+            }),
+            "the stale application should still be ticking when the dart arrives"
+        );
         state.advance_tick(0.0);
 
         let poison_magnitude = TowerKind::MenaraSumpitan.poison_magnitude(1).unwrap();
