@@ -1044,6 +1044,7 @@ fn spawn_building_button(
 fn spawn_building_info_panel(
     commands: &mut Commands,
     tower: &PlacedTower,
+    emas: u32,
     windows: &Query<&Window>,
 ) {
     let layout = dialog_layout(window_half_extent(windows));
@@ -1099,7 +1100,7 @@ fn spawn_building_info_panel(
         PlayingUi,
     ));
 
-    let upgradable = tower.kind.upgrade_cost(tower.tier).is_some();
+    let upgradable = tower.kind.upgrade_cost(tower.tier).is_some_and(|cost| emas >= cost);
     let upgrade_color = if upgradable {
         BUILDING_UPGRADE_COLOR
     } else {
@@ -1150,7 +1151,7 @@ pub fn sync_building_info_panel(
     let Some(tower) = level.state.tower_at(cell) else {
         return;
     };
-    spawn_building_info_panel(&mut commands, tower, &windows);
+    spawn_building_info_panel(&mut commands, tower, level.state.emas, &windows);
 }
 
 /// Routes a click while the building info panel is open: Naikkan Tingkat
