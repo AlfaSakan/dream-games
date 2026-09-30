@@ -951,7 +951,7 @@ const SELL_BUTTON_COLOR: Color = Color::srgb(0.55, 0.25, 0.2);
 /// spaced and vertically centered as a group — the shared layout both
 /// [`building_button_positions`] (2: Upgrade/Jual) and
 /// [`spawn_build_selection_panel`] (one per `TowerKind`) build on.
-#[allow(clippy::cast_precision_loss)] // button count is tiny (2-3), far below f32's mantissa
+#[allow(clippy::cast_precision_loss)] // button count is tiny (currently 4), far below f32's mantissa
 fn stacked_button_positions(layout: &DialogLayout, count: usize) -> Vec<Vec2> {
     let x = layout.panel_center.x + layout.panel_size.x / 2.0
         - DIALOG_PANEL_PADDING
@@ -979,6 +979,7 @@ fn building_info_text(tower: &PlacedTower) -> String {
     let tier = tower.tier;
     let description = tower.kind.description();
     let poison = poison_stat_line(tower.kind, tower.tier);
+    let splash = splash_stat_line(tower.kind, tower.tier);
     let next = match tower.kind.upgrade_cost(tower.tier) {
         Some(cost) => format!("Biaya naik tingkat: {cost} Emas"),
         None => "Sudah tingkat maksimal".to_string(),
@@ -986,7 +987,7 @@ fn building_info_text(tower: &PlacedTower) -> String {
     format!(
         "{description}\n\
          Tingkat: {tier}/{MAX_TOWER_TIER}\n\
-         Damage: {damage}   Jangkauan: {range}{poison}\n\
+         Damage: {damage}   Jangkauan: {range}{poison}{splash}\n\
          {next}"
     )
 }
@@ -1000,6 +1001,17 @@ fn building_info_text(tower: &PlacedTower) -> String {
 fn poison_stat_line(kind: TowerKind, tier: u8) -> String {
     match kind.poison_magnitude(tier) {
         Some(magnitude) => format!("\nRacun: {magnitude}/tick selama {POISON_DURATION_TICKS} tick"),
+        None => String::new(),
+    }
+}
+
+/// A `\nLedakan: ...` line describing `kind`'s splash radius at `tier` (see
+/// [`TowerKind::splash_radius`]), or an empty string for archetypes without
+/// one — the [`poison_stat_line`] sibling for Menara Lantaka, whose breadth
+/// (not its per-hit [`TowerKind::base_damage`]) is its actual power.
+fn splash_stat_line(kind: TowerKind, tier: u8) -> String {
+    match kind.splash_radius(tier) {
+        Some(radius) => format!("\nLedakan: radius {radius}"),
         None => String::new(),
     }
 }
@@ -1366,7 +1378,7 @@ pub fn handle_wira_info_click(
 /// `text_x` anchor the "Pilih Bangunan" title uses), vertically centered in
 /// the body area below the title rather than hugging it — so a taller panel
 /// doesn't just leave dead space between the row and the bottom border.
-#[allow(clippy::cast_precision_loss)] // button count is tiny (2-3), far below f32's mantissa
+#[allow(clippy::cast_precision_loss)] // button count is tiny (currently 4), far below f32's mantissa
 fn build_option_positions(layout: &DialogLayout, count: usize, button_size: Vec2) -> Vec<Vec2> {
     let panel_bottom = layout.panel_center.y - layout.panel_size.y / 2.0;
     let body_bottom = panel_bottom + DIALOG_PANEL_PADDING;
@@ -1386,15 +1398,16 @@ fn build_option_label(kind: TowerKind) -> String {
     let cost = kind.place_cost();
     let TowerStats { damage, range } = tower_stats(kind, 1);
     let poison = poison_stat_line(kind, 1);
-    format!("{name}\n{cost} Emas — dmg {damage}, jangkauan {range}{poison}")
+    let splash = splash_stat_line(kind, 1);
+    format!("{name}\n{cost} Emas — dmg {damage}, jangkauan {range}{poison}{splash}")
 }
 
 /// A build-option button's fill size, derived from its label — the same
 /// rough per-character/per-line heuristic idiom as [`nameplate_size`],
-/// floored at [`BUILD_OPTION_BUTTON_SIZE`]. Needed because Menara
-/// Sumpitan's label has a third (poison) line the other two archetypes'
-/// don't (see `poison_stat_line`), which the fixed floor size alone
-/// doesn't fit.
+/// floored at [`BUILD_OPTION_BUTTON_SIZE`]. Needed because some archetypes'
+/// labels carry an extra stat line the others' don't (Menara Sumpitan's
+/// poison, Menara Lantaka's splash — see `poison_stat_line` and
+/// `splash_stat_line`), which the fixed floor size alone doesn't fit.
 #[allow(clippy::cast_precision_loss)] // label lines/chars are a few dozen, far below f32's mantissa
 fn build_option_button_size(label: &str) -> Vec2 {
     let longest_line = label.lines().map(|line| line.chars().count()).max().unwrap_or(0);
@@ -1456,7 +1469,12 @@ fn spawn_build_selection_panel(
     rank: Rank,
     windows: &Query<&Window>,
 ) {
-    let kinds = [TowerKind::MenaraTombak, TowerKind::MenaraPemanah, TowerKind::MenaraSumpitan];
+    let kinds = [
+        TowerKind::MenaraTombak,
+        TowerKind::MenaraPemanah,
+        TowerKind::MenaraSumpitan,
+        TowerKind::MenaraLantaka,
+    ];
     let labels = kinds.map(build_option_label);
     let button_size = labels
         .iter()

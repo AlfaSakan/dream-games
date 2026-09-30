@@ -257,22 +257,25 @@ pub fn sync_tower_range_indicator(
     }
 }
 
-/// Spawns one projectile per ranged tower/enemy pair that tower just fired
-/// at, plus a non-moving impact burst per enemy a melee tower or Wira just
-/// hit. All three read back state `advance_game_tick` already populated
-/// this tick — `tower_attack_targets` and `melee_attack_targets`
+/// Spawns one projectile per ranged shot a tower just fired (one per
+/// `tower_attack_targets` entry — a splash archetype like
+/// `TowerKind::MenaraLantaka` contributes one entry for its primary target
+/// plus one more per enemy caught in its splash radius, each a full shot in
+/// its own right), plus a non-moving impact burst per enemy a melee tower
+/// or Wira just hit. All three read back state `advance_game_tick` already
+/// populated this tick — `tower_attack_targets` and `melee_attack_targets`
 /// (`game::GameState::resolve_tower_damage`) and `wira_attack_targets`
 /// (`game::GameState::resolve_wira_attack`) — rather than re-deriving a
-/// range check here, since towers are single-target (nearest enemy only)
-/// and Wira has a cooldown: either re-derived check could show a
-/// projectile for a hit that didn't actually happen. Each spawned
-/// [`Projectile`] carries its `TowerAttackTarget`'s damage/poison payload,
-/// which `update_projectiles` applies once it actually reaches the target
-/// — so unlike the melee/Wira bursts, this system does touch `Level`
-/// indirectly, through that later hand-off. Doesn't follow the
-/// despawn-everything-and-respawn idiom other sync systems here use — each
-/// projectile is an independent, short-lived visual `update_projectiles`
-/// retires on its own, not a persistent set rebuilt from `Level`.
+/// range check here, since a tower's hits depend on its archetype and Wira
+/// has a cooldown: either re-derived check could show a projectile for a
+/// hit that didn't actually happen. Each spawned [`Projectile`] carries its
+/// `TowerAttackTarget`'s damage/poison payload, which `update_projectiles`
+/// applies once it actually reaches the target — so unlike the melee/Wira
+/// bursts, this system does touch `Level` indirectly, through that later
+/// hand-off. Doesn't follow the despawn-everything-and-respawn idiom other
+/// sync systems here use — each projectile is an independent, short-lived
+/// visual `update_projectiles` retires on its own, not a persistent set
+/// rebuilt from `Level`.
 #[allow(clippy::needless_pass_by_value)] // Bevy systems require Res<T> by value, not &Res<T>
 pub fn spawn_attack_projectiles(
     mut commands: Commands,
